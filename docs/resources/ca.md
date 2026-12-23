@@ -35,6 +35,7 @@ resource "mazevault_certificate" "svc" {
 - `valid_years` - (Required, ForceNew) Number of years the CA certificate is valid.
 - `key_size` - (Required, ForceNew) Key size for the CA. For RSA use `2048` or `4096`; for ECDSA use `256` (P-256), `384` (P-384) or `521` (P-521).
 - `key_algorithm` - (Optional, Computed, ForceNew) Key algorithm for the CA: `RSA` (default) or `ECDSA`. Must be paired with a compatible `key_size`.
+- `scep_enabled` - (Optional) Accept SCEP enrolment at `/api/v1/scep/<id>` for this CA. Defaults to `false`. Turning it on generates the CA's own challenge (`scep_challenge`); turning it off forgets it. Changed in place, the CA is not replaced.
 
 ## Attribute Reference
 
@@ -48,6 +49,7 @@ In addition to all arguments above, the following computed attributes are export
 - `serial_number` - Serial number of the CA certificate.
 - `ocsp_url` - OCSP responder URL published for certificates issued by this CA.
 - `crl_url` - CRL Distribution Point (CDP) URL published for certificates issued by this CA.
+- `scep_challenge` - (Sensitive) The SCEP challengePassword generated when `scep_enabled` turned on; configure it in the SCEP profiles of your MDM. MazeVault keeps only a hash, so the value exists only in the state that enabled SCEP (empty after an import). To rotate it, apply `scep_enabled = false`, then `true` again.
 
 ## Import
 
@@ -56,4 +58,3 @@ The internal CA is a singleton per organization, so it is imported by organizati
 ```
 terraform import mazevault_ca.org_root <organization_id>
 ```
-

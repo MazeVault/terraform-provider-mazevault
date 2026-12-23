@@ -2,6 +2,8 @@
 
 Project grouping secrets, certificates, and integrations under a single RBAC boundary.
 
+A project cannot move to another organization: changing `organization_id` fails at plan time (a replacement would delete the project with every secret in it). To move secrets, create a new `mazevault_project` in the other organization, migrate them, and remove the old project explicitly. The ID is compared case-insensitively.
+
 ## Example Usage
 
 ```hcl

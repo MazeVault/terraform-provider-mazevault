@@ -7,10 +7,10 @@ import (
 	"strings"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &EntraAppRegistrationDataSource{}
@@ -56,9 +56,10 @@ func (d *EntraAppRegistrationDataSource) Metadata(_ context.Context, req datasou
 func (d *EntraAppRegistrationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Looks up a Microsoft Entra ID application registration synchronised into a project Entra integration " +
-			"by its application (client) ID and exposes its MazeVault identifiers and credentials. Use it to feed " +
-			"`credential_id` into `mazevault_entra_rotation_config` after `mazevault_entra_integration_scope` has selected " +
-			"and synchronised the application. Secret values are never exposed.",
+			"by its application (client) ID and exposes its MazeVault identifiers and credentials. After " +
+			"`mazevault_entra_integration_scope` has selected and synchronised the application, pass `id` to " +
+			"`mazevault_entra_credential` (a secret MazeVault creates and rotates); the credential IDs listed here change with " +
+			"every rotation. Secret values are never exposed.",
 		Attributes: map[string]schema.Attribute{
 			"integration_id": schema.StringAttribute{Required: true, MarkdownDescription: "ID of the project Entra integration."},
 			"app_id":         schema.StringAttribute{Required: true, MarkdownDescription: "Entra application (client) ID to look up."},

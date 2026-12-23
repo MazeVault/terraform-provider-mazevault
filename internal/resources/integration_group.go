@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &IntegrationGroupResource{}
@@ -52,8 +52,9 @@ func (r *IntegrationGroupResource) Schema(_ context.Context, _ resource.SchemaRe
 				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"project_id": schema.StringAttribute{
-				Required:    true,
-				Description: "The ID of the project this group belongs to.",
+				Required:      true,
+				Description:   "The ID of the project this group belongs to. Changing it re-creates the group.",
+				PlanModifiers: replaceIfIDChanged,
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
@@ -142,6 +143,9 @@ func (r *IntegrationGroupResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	group, err := r.client.GetIntegrationGroup(data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to read integration group %s: %s", data.ID.ValueString(), err))
 		return
@@ -152,8 +156,8 @@ func (r *IntegrationGroupResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	data.Name = types.StringValue(group.Name)
-	data.Description = types.StringValue(group.Description)
-	data.ProjectID = types.StringValue(group.ProjectID)
+	data.Description = readString(data.Description, group.Description)
+	data.ProjectID = sameFold(data.ProjectID, group.ProjectID)
 
 	data.Mappings = nil
 	for _, m := range group.Mappings {
@@ -193,7 +197,6 @@ func (r *IntegrationGroupResource) Update(ctx context.Context, req resource.Upda
 	}
 
 	data.Name = types.StringValue(group.Name)
-	data.Description = types.StringValue(group.Description)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -204,7 +207,7 @@ func (r *IntegrationGroupResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
-	if err := r.client.DeleteIntegrationGroup(data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteIntegrationGroup(data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to delete integration group %s: %s", data.ID.ValueString(), err))
 	}
 }

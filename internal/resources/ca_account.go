@@ -5,19 +5,63 @@ import (
 	"fmt"
 	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &CAAccountResource{}
 var _ resource.ResourceWithValidateConfig = &CAAccountResource{}
 var _ resource.ResourceWithImportState = &CAAccountResource{}
+var _ resource.ResourceWithModifyPlan = &CAAccountResource{}
+
+// defaultCAChangeWarning is the backend's warning for a change of the default CA (pki.DefaultCAChangeWarning);
+// keep the two texts equal.
+const defaultCAChangeWarning = "Changing the default CA changes the CA that issues new agent certificates. " +
+	"If agents connect through an ingress that checks their client certificate (agentClientCASecret), that ingress must trust " +
+	"the chains of both the previous and the new CA before the change, until every agent has a certificate from the new CA; " +
+	"otherwise agents are refused. Certificates that agents already hold stay valid."
+
+// ModifyPlan warns at plan time when the apply would choose, move or clear the organization's default CA.
+func (r *CAAccountResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy: the default account is refused by the backend, nothing changes
+	}
+	var plan CAAccountModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || plan.IsDefault.IsUnknown() || plan.IsDefault.IsNull() {
+		return
+	}
+	was := false
+	if !req.State.Raw.IsNull() {
+		var state CAAccountModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		was = !state.IsDefault.IsNull() && !state.IsDefault.IsUnknown() && state.IsDefault.ValueBool()
+	}
+	if plan.IsDefault.ValueBool() != was {
+		resp.Diagnostics.AddAttributeWarning(path.Root("is_default"), "This apply changes the organization's default CA",
+			defaultCAChangeWarning+" Only an organization administrator (org:admin) can make this change.")
+	}
+}
+
+// addAPIWarnings passes on the warnings the backend returned with an update.
+func addAPIWarnings(diags *diag.Diagnostics, account *mazevault.CAAccount) {
+	if account == nil {
+		return
+	}
+	for _, w := range account.Warnings {
+		diags.AddWarning("MazeVault warning", w)
+	}
+}
 
 var supportedCAProviderTypes = map[string]struct{}{
 	"digicert":    {},
@@ -55,8 +99,11 @@ type CAAccountModel struct {
 	EABKid         types.String `tfsdk:"eab_kid"`
 	EABHMACKey     types.String `tfsdk:"eab_hmac_key"`
 	Credentials    types.Map    `tfsdk:"credentials"`
+	CredentialsWO  types.Map    `tfsdk:"credentials_wo"`
+	CredentialsWOV types.Int64  `tfsdk:"credentials_wo_version"`
 	Settings       types.Map    `tfsdk:"settings"`
 	Status         types.String `tfsdk:"status"`
+	IsDefault      types.Bool   `tfsdk:"is_default"`
 }
 
 // buildCredentials assembles the backend credentials map from the non-empty
@@ -64,6 +111,8 @@ type CAAccountModel struct {
 // directory_url and the EAB pair; API-style providers use api_key/base_url.
 // Self-hosted providers (smallstep, adcs, vault, est) take their secret material
 // from the generic `credentials` map, which is merged last so explicit keys win.
+// Write-only material (`credentials_wo`) is not part of the model that Terraform
+// stores; callers merge it from the configuration with mergeWriteOnlyCredentials.
 func (data CAAccountModel) buildCredentials(ctx context.Context) (map[string]string, diag.Diagnostics) {
 	cfg := map[string]string{}
 	if v := data.APIKey.ValueString(); v != "" {
@@ -97,6 +146,67 @@ func (data CAAccountModel) buildCredentials(ctx context.Context) (map[string]str
 		}
 	}
 	return cfg, nil
+}
+
+// mergeWriteOnlyCredentials adds the write-only credentials of the configuration on top of cfg.
+// Terraform never stores write-only values, so they are available only from req.Config, never
+// from the plan or the state.
+func mergeWriteOnlyCredentials(ctx context.Context, cfg map[string]string, wo types.Map) diag.Diagnostics {
+	if wo.IsNull() || wo.IsUnknown() {
+		return nil
+	}
+	var generic map[string]string
+	diags := wo.ElementsAs(ctx, &generic, false)
+	if diags.HasError() {
+		return diags
+	}
+	for key, value := range generic {
+		if value != "" {
+			cfg[key] = value
+		}
+	}
+	return nil
+}
+
+// writeOnlyCredentialsConfigured reports whether credentials_wo carries at least one non-empty value.
+func writeOnlyCredentialsConfigured(ctx context.Context, wo types.Map) bool {
+	if wo.IsNull() || wo.IsUnknown() {
+		return false
+	}
+	var generic map[string]string
+	if wo.ElementsAs(ctx, &generic, false).HasError() {
+		return false
+	}
+	for _, value := range generic {
+		if value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateWriteOnlyCredentials enforces the write-only contract shared with mazevault_secret:
+// `credentials_wo` needs `credentials_wo_version` (the stored trigger that re-sends it), the
+// version alone is meaningless, and the stored `credentials` map and the write-only map must not
+// both be set for the same account.
+func validateWriteOnlyCredentials(ctx context.Context, data CAAccountModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	hasWO := writeOnlyCredentialsConfigured(ctx, data.CredentialsWO)
+	hasVersion := !data.CredentialsWOV.IsNull() && !data.CredentialsWOV.IsUnknown()
+	hasStored := !data.Credentials.IsNull() && !data.Credentials.IsUnknown() && len(data.Credentials.Elements()) > 0
+	if hasWO && hasStored {
+		diags.AddAttributeError(path.Root("credentials_wo"), "Conflicting credential inputs",
+			"Use either `credentials` (stored in Terraform state) or `credentials_wo` (write-only), not both.")
+	}
+	if hasWO && !hasVersion {
+		diags.AddAttributeError(path.Root("credentials_wo_version"), "Missing write-only version",
+			"`credentials_wo_version` must be set when `credentials_wo` is configured; increment it to re-send the credentials.")
+	}
+	if !hasWO && hasVersion && !data.CredentialsWO.IsUnknown() {
+		diags.AddAttributeError(path.Root("credentials_wo_version"), "Version without write-only credentials",
+			"`credentials_wo_version` only has meaning together with `credentials_wo`.")
+	}
+	return diags
 }
 
 func (data CAAccountModel) buildSettings(ctx context.Context) (map[string]interface{}, diag.Diagnostics) {
@@ -176,7 +286,9 @@ func (data CAAccountModel) validateSettingsHaveNoSecrets(ctx context.Context) di
 // credential. The backend rejects an empty credentials map with a generic
 // "Credentials are required for this provider type" 400; validating here yields a
 // clear, actionable message (e.g. ACME needs email + directory_url).
-func (data CAAccountModel) validateCredentials(ctx context.Context) error {
+// validateCredentials checks the provider-specific credential requirements. wo is the write-only
+// map from the configuration (nil when the caller has none), merged on top of the stored inputs.
+func (data CAAccountModel) validateCredentials(ctx context.Context, wo types.Map) error {
 	if data.ProviderType.IsNull() || data.ProviderType.IsUnknown() {
 		return nil
 	}
@@ -188,7 +300,7 @@ func (data CAAccountModel) validateCredentials(ctx context.Context) error {
 		return nil
 	}
 	credentials, diags := data.buildCredentials(ctx)
-	if diags.HasError() {
+	if diags.HasError() || mergeWriteOnlyCredentials(ctx, credentials, wo).HasError() {
 		return fmt.Errorf("credentials map is invalid")
 	}
 	switch providerType {
@@ -225,7 +337,11 @@ func (data CAAccountModel) validateCredentials(ctx context.Context) error {
 func (r *CAAccountResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
 	var data CAAccountModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() || data.ProviderType.IsNull() || data.ProviderType.IsUnknown() {
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(validateWriteOnlyCredentials(ctx, data)...)
+	if data.ProviderType.IsNull() || data.ProviderType.IsUnknown() {
 		return
 	}
 	if _, err := validateCAProviderType(data.ProviderType.ValueString()); err != nil {
@@ -290,15 +406,38 @@ func (r *CAAccountResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 				Optional:    true,
 				Sensitive:   true,
 				ElementType: types.StringType,
-				MarkdownDescription: "Provider-specific secret material, encrypted at rest by the backend and never returned by the API (write-only). " +
+				MarkdownDescription: "Provider-specific secret material, encrypted at rest by the backend and never returned by the API. " +
 					"Use it for self-hosted providers: `smallstep` → `provisioner_password` (and optionally `provisioner_key_json`); " +
 					"`adcs` → `username`, `password`; `vault` → `token`; `est` → `username`, `password`. " +
-					"Keys given here take precedence over the typed attributes (`api_key`, `email`, …). Never put secrets in `settings`.",
+					"Keys given here take precedence over the typed attributes (`api_key`, `email`, …). Never put secrets in `settings`. " +
+					"Marked sensitive, but Terraform still stores it in state: prefer `credentials_wo` with Terraform 1.11+.",
+			},
+			"credentials_wo": schema.MapAttribute{
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
+				ElementType: types.StringType,
+				MarkdownDescription: "Write-only variant of `credentials` for Terraform 1.11+: read from the configuration on create and " +
+					"whenever `credentials_wo_version` changes, never stored in plan or state. Mutually exclusive with `credentials`.",
+			},
+			"credentials_wo_version": schema.Int64Attribute{
+				Optional:            true,
+				MarkdownDescription: "Stored trigger for re-sending `credentials_wo`. Increment it when the write-only credentials should be updated on the backend.",
 			},
 			"settings": schema.MapAttribute{
 				Optional:            true,
 				ElementType:         types.StringType,
 				MarkdownDescription: "Non-secret provider settings persisted in the CA account metadata (plaintext), such as `organization_id`, `container_id`, `server_platform_id`, `dcv_method`, `certificate_dcv_scope`, SSLMarket contact defaults, Smallstep `server_url`/`provisioner_name`/`provisioner_type`/`root_fingerprint`/`default_ttl`, or ADCS `enrollment_url`/`enrollment_mode`/`auth_type`/`template`. Keys that look like secrets (password, token, key, …) are rejected; use `credentials` for them.",
+			},
+			"is_default": schema.BoolAttribute{
+				Optional: true,
+				Computed: true,
+				// No default: an account without this argument keeps whatever was chosen elsewhere (the UI).
+				PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				MarkdownDescription: "Makes this account the organization's default CA: it issues the organization's system certificates (agent mTLS) instead of the internal MazeVault CA. " +
+					"Only the internal CA, AD CS, Smallstep, HashiCorp Vault and EST accounts can be the default, and the account must be `active`. An organization has at most one default; `true` here clears it on the previous account, so set it on one `mazevault_ca_account` only. " +
+					"Changing it needs `org:admin` in the organization; the plan warns about what the change needs. " +
+					"Without this argument Terraform leaves the choice alone. Set it to `false` before destroying the default account.",
 			},
 			"status": schema.StringAttribute{
 				Computed:            true,
@@ -323,17 +462,19 @@ func (r *CAAccountResource) Configure(_ context.Context, req resource.ConfigureR
 }
 
 func (r *CAAccountResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	var data CAAccountModel
+	var data, config CAAccountModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := data.validateCredentials(ctx); err != nil {
+	if err := data.validateCredentials(ctx, config.CredentialsWO); err != nil {
 		resp.Diagnostics.AddError("Invalid CA Account Credentials", err.Error())
 		return
 	}
 	credentials, diags := data.buildCredentials(ctx)
 	resp.Diagnostics.Append(diags...)
+	resp.Diagnostics.Append(mergeWriteOnlyCredentials(ctx, credentials, config.CredentialsWO)...)
 	settings, diags := data.buildSettings(ctx)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -353,7 +494,20 @@ func (r *CAAccountResource) Create(ctx context.Context, req resource.CreateReque
 	}
 	data.ID = types.StringValue(created.ID)
 	data.Status = types.StringValue(created.Status)
+	// Save the account first: a refused default must not leave it outside the state.
+	wantDefault := !data.IsDefault.IsUnknown() && data.IsDefault.ValueBool()
+	data.IsDefault = types.BoolValue(false)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+	if !wantDefault || resp.Diagnostics.HasError() {
+		return
+	}
+	updated, err := r.client.SetCAAccountDefault(data.OrganizationID.ValueString(), created.ID, true)
+	if err != nil {
+		resp.Diagnostics.AddError("Create CA Account Error", fmt.Sprintf("The CA account was created, but making it the default CA failed: %s", err))
+		return
+	}
+	addAPIWarnings(&resp.Diagnostics, updated)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("is_default"), true)...)
 }
 
 func (r *CAAccountResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -363,6 +517,9 @@ func (r *CAAccountResource) Read(ctx context.Context, req resource.ReadRequest, 
 		return
 	}
 	acc, err := r.client.GetCAAccount(data.OrganizationID.ValueString(), data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -384,6 +541,7 @@ func (r *CAAccountResource) Read(ctx context.Context, req resource.ReadRequest, 
 	}
 	data.ProviderType = types.StringValue(acc.ProviderType)
 	data.Status = types.StringValue(acc.Status)
+	data.IsDefault = types.BoolValue(acc.IsDefault)
 	// api_key, base_url, email, directory_url, eab_kid, eab_hmac_key are
 	// write-only credentials. settings are provider metadata; preserve state because
 	// the SDK response does not currently expose backend metadata distinctly.
@@ -391,33 +549,57 @@ func (r *CAAccountResource) Read(ctx context.Context, req resource.ReadRequest, 
 }
 
 func (r *CAAccountResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state CAAccountModel
+	var plan, state, config CAAccountModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
 	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := plan.validateCredentials(ctx); err != nil {
-		resp.Diagnostics.AddError("Invalid CA Account Credentials", err.Error())
-		return
+	// Write-only credentials travel again only when their version changed; otherwise the backend keeps
+	// the stored ones (it ignores an empty credentials map on update) and only metadata is written, so
+	// the provider-specific "requires credentials[...]" rules apply only to what is sent now.
+	resendWO := shouldSendWriteOnlyValue(state.CredentialsWOV, plan.CredentialsWOV)
+	usesWO := writeOnlyCredentialsConfigured(ctx, config.CredentialsWO)
+	if !usesWO || resendWO {
+		if err := plan.validateCredentials(ctx, config.CredentialsWO); err != nil {
+			resp.Diagnostics.AddError("Invalid CA Account Credentials", err.Error())
+			return
+		}
 	}
 	cfgU, diags := plan.buildCredentials(ctx)
 	resp.Diagnostics.Append(diags...)
+	if resendWO {
+		resp.Diagnostics.Append(mergeWriteOnlyCredentials(ctx, cfgU, config.CredentialsWO)...)
+	}
 	settings, diags := plan.buildSettings(ctx)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	providerType := canonicalCAProviderType(plan.ProviderType.ValueString())
-	if _, err := r.client.UpdateCAAccount(state.OrganizationID.ValueString(), state.ID.ValueString(), &mazevault.CreateCAAccountRequest{
+	// The default is sent only when the configuration changes it: an update of anything else must not undo a
+	// choice made elsewhere.
+	var isDefault *bool
+	if !plan.IsDefault.IsUnknown() && !plan.IsDefault.IsNull() && !plan.IsDefault.Equal(state.IsDefault) {
+		want := plan.IsDefault.ValueBool()
+		isDefault = &want
+	}
+	updated, err := r.client.UpdateCAAccount(state.OrganizationID.ValueString(), state.ID.ValueString(), &mazevault.CreateCAAccountRequest{
 		DisplayName:  plan.Name.ValueString(),
 		Name:         plan.Name.ValueString(),
 		ProviderType: providerType,
 		Credentials:  cfgU,
 		Settings:     settings,
-	}); err != nil {
+		IsDefault:    isDefault,
+	})
+	if err != nil {
 		resp.Diagnostics.AddError("Update CA Account Error", fmt.Sprintf("Unable to update CA account: %s", err))
 		return
+	}
+	addAPIWarnings(&resp.Diagnostics, updated)
+	if plan.IsDefault.IsUnknown() || plan.IsDefault.IsNull() {
+		plan.IsDefault = state.IsDefault
 	}
 	plan.ID = state.ID
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
@@ -429,8 +611,7 @@ func (r *CAAccountResource) Delete(ctx context.Context, req resource.DeleteReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// An object that is already gone needs no deletion.
-	if err := r.client.DeleteCAAccount(data.OrganizationID.ValueString(), data.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
+	if err := ignoreNotFound(r.client.DeleteCAAccount(data.OrganizationID.ValueString(), data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete CA Account Error", fmt.Sprintf("Unable to delete CA account: %s", err))
 	}
 }

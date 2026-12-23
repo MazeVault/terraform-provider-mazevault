@@ -3,6 +3,8 @@ package mazevault
 import (
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 )
 
@@ -10,6 +12,7 @@ import (
 // alongside rotation config API responses.
 type RotationResourceDetail struct {
 	ID                   string     `json:"id"`
+	ResourceKind         string     `json:"resource_kind,omitempty"`
 	Enabled              bool       `json:"enabled"`
 	ManualOnly           bool       `json:"manual_only"`
 	ScheduleExpression   string     `json:"schedule_expression"`
@@ -17,6 +20,8 @@ type RotationResourceDetail struct {
 	StatusSummary        string     `json:"status_summary"`
 	NextDueAt            *time.Time `json:"next_due_at"`
 	EnvironmentScope     string     `json:"environment_scope"`
+	// Metadata is the kind-specific projection (for entra_credential: successor_credential_id, app_registration_id).
+	Metadata map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // RotationConfigDetail represents a full rotation config as returned by the API.
@@ -59,12 +64,17 @@ type CreateRotationConfigRequest struct {
 
 // UpdateRotationConfigRequest represents the request body for updating a rotation config.
 type UpdateRotationConfigRequest struct {
-	Enabled              bool                   `json:"enabled"`
-	Schedule             string                 `json:"schedule,omitempty"`
-	RotationIntervalDays int                    `json:"rotation_interval_days,omitempty"`
-	NotificationEmails   []string               `json:"notification_emails,omitempty"`
-	PostActions          []PostRotationActionWF `json:"post_actions,omitempty"`
-	SecretCustodyMode    string                 `json:"secret_custody_mode,omitempty"`
+	Enabled              bool   `json:"enabled"`
+	Schedule             string `json:"schedule,omitempty"`
+	RotationIntervalDays int    `json:"rotation_interval_days,omitempty"`
+	// NotificationEmails and PostActions: nil keeps the stored list, an empty slice clears it. Without omitempty, so
+	// an empty slice reaches the backend as [] (#120522).
+	NotificationEmails []string               `json:"notification_emails"`
+	PostActions        []PostRotationActionWF `json:"post_actions"`
+	SecretCustodyMode  string                 `json:"secret_custody_mode,omitempty"`
+	// Environment is the slug of the target environment; without it a manual trigger fails the preflight
+	// (target_environment_missing).
+	Environment string `json:"environment,omitempty"`
 }
 
 // CreateRotationConfig creates a new rotation config for a secret.
@@ -117,21 +127,37 @@ func (c *Client) DeleteRotationConfig(id string) error {
 
 // RotationWorkflowDetail represents a rotation workflow (backed by same RotationConfig on the server side,
 // but exposed with richer workflow step and integration data for the Terraform provider).
+//
+// The backend answers with SecretRotationConfigResponse, which serialises some fields camelCase.
 type RotationWorkflowDetail struct {
-	ID                   string                 `json:"id"`
-	SecretID             string                 `json:"secret_id"`
-	Environment          string                 `json:"environment"`
-	Enabled              bool                   `json:"enabled"`
-	Schedule             string                 `json:"schedule"`
-	RotationIntervalDays int                    `json:"rotation_interval_days"`
-	RotationStrategy     string                 `json:"rotation_strategy,omitempty"`
-	TargetEnvironment    string                 `json:"target_environment,omitempty"`
-	GracePeriodMinutes   int                    `json:"grace_period_minutes,omitempty"`
-	ResourceKind         string                 `json:"resource_kind,omitempty"`
-	LinkedIntegrations   []string               `json:"linked_integrations,omitempty"`
-	PostRotationActions  []PostRotationActionWF `json:"post_rotation_actions,omitempty"`
-	CreatedAt            time.Time              `json:"created_at"`
-	UpdatedAt            time.Time              `json:"updated_at"`
+	ID       string `json:"id"`
+	SecretID string `json:"secret_id"`
+	Enabled  bool   `json:"enabled"`
+	Schedule string `json:"schedule"`
+	// RotationIntervalDays is serialised as camelCase by the backend.
+	RotationIntervalDays int `json:"rotationIntervalDays"`
+	// NotificationEmails is serialised as camelCase by the backend.
+	NotificationEmails []string `json:"notificationEmails,omitempty"`
+	// PostRotationActions is the backend's camelCase "postActions".
+	PostRotationActions []PostRotationActionWF `json:"postActions,omitempty"`
+	// Resource is the canonical rotation resource; its EnvironmentScope is the workflow's environment.
+	Resource RotationResourceDetail `json:"resource"`
+	// Deprecated: the backend does not return a top-level environment; read Resource.EnvironmentScope.
+	Environment string `json:"environment"`
+	// Deprecated: the backend has no rotation strategy; RotationStrategy is always empty.
+	RotationStrategy string `json:"rotation_strategy,omitempty"`
+	// Deprecated: the backend does not return target_environment; TargetEnvironment is always empty.
+	TargetEnvironment string `json:"target_environment,omitempty"`
+	// Deprecated: the backend has no grace period; GracePeriodMinutes is always 0.
+	GracePeriodMinutes int `json:"grace_period_minutes,omitempty"`
+	// Deprecated: the backend does not return resource_kind here; read Resource from GetRotationConfig.
+	ResourceKind string `json:"resource_kind,omitempty"`
+	// Deprecated: the backend has no linked integrations; LinkedIntegrations is always empty.
+	LinkedIntegrations []string `json:"linked_integrations,omitempty"`
+	// Deprecated: the backend does not return created_at; CreatedAt is always zero.
+	CreatedAt time.Time `json:"created_at"`
+	// Deprecated: the backend does not return updated_at; UpdatedAt is always zero.
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // PostRotationActionWF represents a single post-rotation action in a workflow.
@@ -148,21 +174,38 @@ type PostRotationActionWF struct {
 
 // CreateRotationWorkflowRequest creates a rotation workflow via the rotation/configs endpoint.
 type CreateRotationWorkflowRequest struct {
-	SecretID             string                 `json:"secret_id"`
-	Enabled              bool                   `json:"enabled"`
-	Schedule             string                 `json:"schedule,omitempty"`
-	RotationIntervalDays int                    `json:"rotation_interval_days,omitempty"`
-	RotationStrategy     string                 `json:"rotation_strategy,omitempty"`
-	TargetEnvironment    string                 `json:"target_environment,omitempty"`
-	GracePeriodMinutes   int                    `json:"grace_period_minutes,omitempty"`
-	ResourceKind         string                 `json:"resource_kind,omitempty"`
-	LinkedIntegrations   []string               `json:"linked_integrations,omitempty"`
-	PostRotationActions  []PostRotationActionWF `json:"post_rotation_actions,omitempty"`
+	SecretID             string   `json:"secret_id,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	Schedule             string   `json:"schedule,omitempty"`
+	RotationIntervalDays int      `json:"rotation_interval_days,omitempty"`
+	NotificationEmails   []string `json:"notification_emails,omitempty"`
+	// PostRotationActions is sent as the backend's "post_actions". On update nil keeps the stored actions and an empty
+	// slice clears them, so it has no omitempty (#120522).
+	PostRotationActions []PostRotationActionWF `json:"post_actions"`
+	// Environment is the slug of the environment the workflow writes back to. Only the update (PUT) binds it, so
+	// CreateRotationWorkflow sends it with a follow-up update.
+	Environment string `json:"environment,omitempty"`
+	// Deprecated: the backend has no rotation strategy and ignores it.
+	RotationStrategy string `json:"rotation_strategy,omitempty"`
+	// Deprecated: the backend ignores target_environment here; set the environment with UpdateRotationConfig.
+	TargetEnvironment string `json:"target_environment,omitempty"`
+	// Deprecated: the backend has no grace period and ignores it.
+	GracePeriodMinutes int `json:"grace_period_minutes,omitempty"`
+	// Deprecated: the backend ignores resource_kind (rotation configs are always secret configs).
+	ResourceKind string `json:"resource_kind,omitempty"`
+	// Deprecated: the backend has no linked integrations and ignores them.
+	LinkedIntegrations []string `json:"linked_integrations,omitempty"`
 }
 
 // CreateRotationWorkflow creates a new rotation workflow.
+//
+// POST /rotation/configs does not bind environment, so a request with Environment is sent as POST (without it) and
+// then PUT (with it). Both write the same values: if the PUT fails, retrying the whole call is safe (the backend
+// updates the secret's single rotation config instead of creating a second one).
 func (c *Client) CreateRotationWorkflow(req *CreateRotationWorkflowRequest) (*RotationWorkflowDetail, error) {
-	httpReq, err := c.newRequest(http.MethodPost, "/api/v1/rotation/configs", req)
+	post := *req
+	post.Environment = ""
+	httpReq, err := c.newRequest(http.MethodPost, "/api/v1/rotation/configs", &post)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +213,10 @@ func (c *Client) CreateRotationWorkflow(req *CreateRotationWorkflowRequest) (*Ro
 	if err := c.Do(httpReq, &result); err != nil {
 		return nil, err
 	}
-	return &result, nil
+	if req.Environment == "" {
+		return &result, nil
+	}
+	return c.UpdateRotationWorkflow(result.ID, req)
 }
 
 // GetRotationWorkflow retrieves a rotation workflow by ID.
@@ -234,14 +280,16 @@ type CertificateRotationConfigDetail struct {
 // UpdateCertRotationConfigRequest is the request body for
 // PUT /api/v1/certificates/:id/rotation/config.
 type UpdateCertRotationConfigRequest struct {
-	Enabled             *bool                  `json:"enabled"`
-	Schedule            string                 `json:"schedule,omitempty"`
-	RenewalLeadDays     *int                   `json:"renewal_lead_days,omitempty"`
-	MaxRetryAttempts    *int                   `json:"max_retry_attempts,omitempty"`
-	RetryDelaySeconds   *int                   `json:"retry_delay_seconds,omitempty"`
-	TimeoutMinutes      *int                   `json:"timeout_minutes,omitempty"`
-	NotificationEmails  []string               `json:"notification_emails,omitempty"`
-	PostRotationActions []PostRotationActionWF `json:"post_rotation_actions,omitempty"`
+	Enabled           *bool  `json:"enabled"`
+	Schedule          string `json:"schedule,omitempty"`
+	RenewalLeadDays   *int   `json:"renewal_lead_days,omitempty"`
+	MaxRetryAttempts  *int   `json:"max_retry_attempts,omitempty"`
+	RetryDelaySeconds *int   `json:"retry_delay_seconds,omitempty"`
+	TimeoutMinutes    *int   `json:"timeout_minutes,omitempty"`
+	// NotificationEmails and PostRotationActions: nil keeps the stored list, an empty slice clears it. Without
+	// omitempty, so an empty slice reaches the backend as [] (#120522).
+	NotificationEmails  []string               `json:"notification_emails"`
+	PostRotationActions []PostRotationActionWF `json:"post_rotation_actions"`
 }
 
 // GetCertificateRotationConfig retrieves the rotation config for a certificate.
@@ -290,6 +338,83 @@ type EntraRotationConfigDetail struct {
 	SoakWindowHours          int                     `json:"soak_window_hours,omitempty"`
 	LastRotatedAt            *time.Time              `json:"last_rotated_at,omitempty"`
 	Resource                 *RotationResourceDetail `json:"resource,omitempty"`
+}
+
+// SuccessorCredentialID is the credential a rotation replaced this one with (resource metadata), "" when none.
+func (d *EntraRotationConfigDetail) SuccessorCredentialID() string {
+	if d == nil || d.Resource == nil {
+		return ""
+	}
+	id, _ := d.Resource.Metadata["successor_credential_id"].(string)
+	return id
+}
+
+// AppRegistrationID is the MazeVault ID of the credential's application registration (resource metadata).
+func (d *EntraRotationConfigDetail) AppRegistrationID() string {
+	if d == nil || d.Resource == nil {
+		return ""
+	}
+	id, _ := d.Resource.Metadata["app_registration_id"].(string)
+	return id
+}
+
+// LineageID is the rotation lineage of the credential (resource metadata), "" from a backend that does not record it.
+func (d *EntraRotationConfigDetail) LineageID() string {
+	if d == nil || d.Resource == nil {
+		return ""
+	}
+	id, _ := d.Resource.Metadata["lineage_id"].(string)
+	return id
+}
+
+// ResolveEntraRotationConfig returns the rotation configuration of the current credential of credentialID's
+// rotation lineage: a rotation replaces the credential by a successor (with a new id) that carries the rotation
+// configuration on. A credential that is gone (cleaned up after its grace period) is bridged through the application's
+// credentials: appRegistrationID and lineageID are what the caller recorded (EntraRotationConfigDetail
+// AppRegistrationID, LineageID), or what an earlier hop answered. The result's CredentialID is the current credential;
+// a lineage that cannot be found is an *APIError 404 (IsNotFoundError).
+func (c *Client) ResolveEntraRotationConfig(credentialID, appRegistrationID, lineageID string) (*EntraRotationConfigDetail, error) {
+	seen := map[string]bool{}
+	current := credentialID
+	var cfg *EntraRotationConfigDetail
+	for hop := 0; hop <= MaxLineageHops; hop++ {
+		if seen[current] {
+			return nil, fmt.Errorf("entra credential %s: rotation lineage loops at %s", credentialID, current)
+		}
+		seen[current] = true
+		next, err := c.GetEntraRotationConfig(current)
+		if err != nil && IsNotFoundError(err) && appRegistrationID != "" {
+			// the credential was cleaned up already: the current one is found through the application
+			cred, credErr := c.ResolveCurrentEntraCredential(appRegistrationID, current, lineageID)
+			if IsNotFoundError(credErr) || (credErr == nil && seen[cred.ID]) {
+				if cfg != nil {
+					return cfg, nil
+				}
+				return nil, err
+			}
+			if credErr != nil {
+				return nil, credErr
+			}
+			current = cred.ID
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		cfg = next
+		if app := cfg.AppRegistrationID(); app != "" {
+			appRegistrationID = app
+		}
+		if lineage := cfg.LineageID(); lineage != "" {
+			lineageID = lineage
+		}
+		successor := cfg.SuccessorCredentialID()
+		if successor == "" {
+			return cfg, nil
+		}
+		current = successor
+	}
+	return nil, fmt.Errorf("entra credential %s: rotation lineage is longer than %d rotations", credentialID, MaxLineageHops)
 }
 
 // ConfigureEntraRotationRequest is the shared request body for both
@@ -387,11 +512,11 @@ func (c *Client) ListRotationResources(kind, environmentScope string) ([]Rotatio
 	path := "/api/v1/rotation/resources"
 	sep := "?"
 	if kind != "" {
-		path += sep + "kind=" + kind
+		path += sep + "kind=" + url.QueryEscape(kind)
 		sep = "&"
 	}
 	if environmentScope != "" {
-		path += sep + "environment_scope=" + environmentScope
+		path += sep + "environment_scope=" + url.QueryEscape(environmentScope)
 	}
 
 	httpReq, err := c.newRequest(http.MethodGet, path, nil)
@@ -416,26 +541,38 @@ type RotationResourceHistoryItem struct {
 	Status      string     `json:"status"`
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
-	Error       string     `json:"error,omitempty"`
+	Error       string     `json:"error_message,omitempty"`
 }
 
 // ListRotationResourceHistoryResponse wraps the history list response.
+//
+// Deprecated: the backend returns a bare array of executions; GetRotationResourceHistory no longer uses this type.
 type ListRotationResourceHistoryResponse struct {
 	Executions []RotationResourceHistoryItem `json:"executions"`
 }
 
-// GetRotationResourceHistory fetches the execution history for a rotation resource.
+// GetRotationResourceHistory fetches the execution history for a rotation resource: the backend's default page of
+// the 20 most recent executions. Use GetRotationResourceHistoryWithLimit for more.
 func (c *Client) GetRotationResourceHistory(kind, resourceID string) ([]RotationResourceHistoryItem, error) {
+	return c.GetRotationResourceHistoryWithLimit(kind, resourceID, 0)
+}
+
+// GetRotationResourceHistoryWithLimit fetches up to limit most recent executions; limit <= 0 uses the backend
+// default (20).
+func (c *Client) GetRotationResourceHistoryWithLimit(kind, resourceID string, limit int) ([]RotationResourceHistoryItem, error) {
 	path := fmt.Sprintf("/api/v1/rotation/resources/%s/%s/history", kind, resourceID)
+	if limit > 0 {
+		path += "?limit=" + strconv.Itoa(limit)
+	}
 	httpReq, err := c.newRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
 	}
-	var result ListRotationResourceHistoryResponse
+	var result []RotationResourceHistoryItem
 	if err := c.Do(httpReq, &result); err != nil {
 		return nil, err
 	}
-	return result.Executions, nil
+	return result, nil
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

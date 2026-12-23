@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &UserRoleResource{}
@@ -19,11 +19,12 @@ func NewUserRoleResource() resource.Resource { return &UserRoleResource{} }
 type UserRoleResource struct{ client *mazevault.Client }
 
 type UserRoleModel struct {
-	ID          types.String `tfsdk:"id"`
-	UserID      types.String `tfsdk:"user_id"`
-	RoleID      types.String `tfsdk:"role_id"`
-	ProjectID   types.String `tfsdk:"project_id"`
-	Environment types.String `tfsdk:"environment"`
+	ID        types.String `tfsdk:"id"`
+	UserID    types.String `tfsdk:"user_id"`
+	RoleID    types.String `tfsdk:"role_id"`
+	ProjectID types.String `tfsdk:"project_id"`
+	// OrganizationID scopes the assignment to one organization (F-SDK-033).
+	OrganizationID types.String `tfsdk:"organization_id"`
 }
 
 func (r *UserRoleResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -32,7 +33,7 @@ func (r *UserRoleResource) Metadata(_ context.Context, req resource.MetadataRequ
 
 func (r *UserRoleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Assigns an RBAC role to a user, optionally scoped to a specific resource.",
+		MarkdownDescription: "Assigns an RBAC role to a user, globally, in one organization or in one project. The role applies in every environment of its scope.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -52,12 +53,12 @@ func (r *UserRoleResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 			"project_id": schema.StringAttribute{
 				Optional:            true,
 				MarkdownDescription: "Project ID to scope the role assignment to. Omit for global assignment.",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				PlanModifiers:       replaceIfValueChanged,
 			},
-			"environment": schema.StringAttribute{
+			"organization_id": schema.StringAttribute{
 				Optional:            true,
-				MarkdownDescription: "Environment to scope the role assignment to (e.g. `production`).",
-				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				MarkdownDescription: "Organization ID to scope the role assignment to. Omit together with `project_id` for global assignment.",
+				PlanModifiers:       replaceIfValueChanged,
 			},
 		},
 	}
@@ -83,9 +84,11 @@ func (r *UserRoleResource) Create(ctx context.Context, req resource.CreateReques
 		return
 	}
 	assignment, err := r.client.AssignRole(data.UserID.ValueString(), &mazevault.AssignRoleRequest{
-		RoleID:      data.RoleID.ValueString(),
-		ProjectID:   data.ProjectID.ValueString(),
-		Environment: data.Environment.ValueString(),
+		RoleID: data.RoleID.ValueString(),
+		Scope: &mazevault.RoleAssignScope{
+			ProjectID:      data.ProjectID.ValueString(),
+			OrganizationID: data.OrganizationID.ValueString(),
+		},
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Assign Role Error", fmt.Sprintf("Unable to assign role: %s", err))
@@ -102,6 +105,9 @@ func (r *UserRoleResource) Read(ctx context.Context, req resource.ReadRequest, r
 		return
 	}
 	roles, err := r.client.GetUserRoles(data.UserID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read User Roles Error", fmt.Sprintf("Unable to read user roles: %s", err))
 		return
@@ -109,8 +115,8 @@ func (r *UserRoleResource) Read(ctx context.Context, req resource.ReadRequest, r
 	for _, ur := range roles {
 		if ur.ID == data.ID.ValueString() {
 			data.RoleID = types.StringValue(ur.RoleID)
-			data.ProjectID = types.StringValue(ur.ProjectID)
-			data.Environment = types.StringValue(ur.Environment)
+			data.ProjectID = readString(data.ProjectID, ur.ProjectID)
+			data.OrganizationID = readString(data.OrganizationID, ur.OrganizationID)
 			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 			return
 		}
@@ -118,8 +124,14 @@ func (r *UserRoleResource) Read(ctx context.Context, req resource.ReadRequest, r
 	resp.State.RemoveResource(ctx)
 }
 
-func (r *UserRoleResource) Update(_ context.Context, _ resource.UpdateRequest, _ *resource.UpdateResponse) {
-	// Role assignments are immutable; changes require destroy and recreate.
+// Update is reached only between null and "" (the same scope for the backend): role assignments are immutable, every
+// real change replaces them, so the plan is stored.
+func (r *UserRoleResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan UserRoleModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !resp.Diagnostics.HasError() {
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	}
 }
 
 func (r *UserRoleResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -128,7 +140,7 @@ func (r *UserRoleResource) Delete(ctx context.Context, req resource.DeleteReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.RemoveRoleAssignment(data.UserID.ValueString(), data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.RemoveRoleAssignment(data.UserID.ValueString(), data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Remove Role Assignment Error", fmt.Sprintf("Unable to remove role assignment: %s", err))
 	}
 }

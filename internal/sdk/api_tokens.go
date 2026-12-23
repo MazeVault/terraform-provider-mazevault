@@ -13,7 +13,7 @@ func (c *Client) CreateAPIToken(name string, scopes []string, duration string) (
 		Duration: duration,
 	}
 
-	req, err := c.newRequest(http.MethodPost, "/api/v1/users/tokens", reqBody)
+	req, err := c.newRequest(http.MethodPost, "/api/v1/users/tokens/", reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -28,7 +28,7 @@ func (c *Client) CreateAPIToken(name string, scopes []string, duration string) (
 
 // ListAPITokens lists all API tokens
 func (c *Client) ListAPITokens() ([]APIToken, error) {
-	req, err := c.newRequest(http.MethodGet, "/api/v1/users/tokens", nil)
+	req, err := c.newRequest(http.MethodGet, "/api/v1/users/tokens/", nil)
 	if err != nil {
 		return nil, err
 	}

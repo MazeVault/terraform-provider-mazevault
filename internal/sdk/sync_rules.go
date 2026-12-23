@@ -7,34 +7,43 @@ import (
 
 // SyncRule represents a synchronization rule between MazeVault and an external provider.
 type SyncRule struct {
-	ID                   string `json:"id"`
-	Name                 string `json:"name"`
-	IntegrationID        string `json:"integration_id"`
-	ProjectID            string `json:"project_id"`
-	TargetEnvironment    string `json:"target_environment,omitempty"`
-	SourcePath           string `json:"source_path,omitempty"`
-	KeyTransformTemplate string `json:"key_transform_template,omitempty"`
-	ConflictStrategy     string `json:"conflict_strategy,omitempty"`
-	SyncDirection        string `json:"sync_direction,omitempty"`
-	SyncMode             string `json:"sync_mode,omitempty"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	IntegrationID     string `json:"integration_id"`
+	ProjectID         string `json:"project_id"`
+	TargetEnvironment string `json:"target_environment,omitempty"`
+	SourcePath        string `json:"source_path,omitempty"`
+	// KeyTransform is the backend's key transformation object (e.g. {"prefix": "app_"}).
+	KeyTransform     map[string]interface{} `json:"key_transform,omitempty"`
+	ConflictStrategy string                 `json:"conflict_strategy,omitempty"`
+	SyncDirection    string                 `json:"sync_direction,omitempty"`
+	SyncMode         string                 `json:"sync_mode,omitempty"`
+	// Deprecated: the backend has no key_transform_template; use KeyTransform.
+	KeyTransformTemplate string `json:"-"`
 	CreatedAt            string `json:"created_at"`
 	UpdatedAt            string `json:"updated_at"`
 }
 
 // CreateSyncRuleRequest is the request body for creating a sync rule.
 type CreateSyncRuleRequest struct {
-	Name                 string `json:"name"`
-	IntegrationID        string `json:"integration_id"`
-	ProjectID            string `json:"project_id"`
-	TargetEnvironment    string `json:"target_environment,omitempty"`
-	SourcePath           string `json:"source_path,omitempty"`
-	KeyTransformTemplate string `json:"key_transform_template,omitempty"`
-	ConflictStrategy     string `json:"conflict_strategy,omitempty"`
-	SyncDirection        string `json:"sync_direction,omitempty"`
-	SyncMode             string `json:"sync_mode,omitempty"`
+	Name              string `json:"name"`
+	IntegrationID     string `json:"integration_id"`
+	ProjectID         string `json:"project_id"`
+	TargetEnvironment string `json:"target_environment,omitempty"`
+	SourcePath        string `json:"source_path,omitempty"`
+	// KeyTransform is the backend's key transformation object (e.g. {"template": "app_{{key}}"}). Always sent: nil
+	// (JSON null) clears it on update.
+	KeyTransform     map[string]interface{} `json:"key_transform"`
+	ConflictStrategy string                 `json:"conflict_strategy,omitempty"`
+	SyncDirection    string                 `json:"sync_direction,omitempty"`
+	SyncMode         string                 `json:"sync_mode,omitempty"`
+	// Deprecated: never sent (the backend has no key_transform_template); use KeyTransform.
+	KeyTransformTemplate string `json:"-"`
 }
 
 // ListSyncRulesResponse is returned by the list endpoint.
+//
+// Deprecated: the backend returns a bare array of rules; ListSyncRules no longer uses this type.
 type ListSyncRulesResponse struct {
 	Rules []SyncRule `json:"rules"`
 }
@@ -46,11 +55,11 @@ func (c *Client) ListSyncRules(projectID string) ([]SyncRule, error) {
 	if err != nil {
 		return nil, err
 	}
-	var resp ListSyncRulesResponse
+	var resp []SyncRule
 	if err := c.Do(r, &resp); err != nil {
 		return nil, err
 	}
-	return resp.Rules, nil
+	return resp, nil
 }
 
 // CreateSyncRule creates a new sync rule for a project.
@@ -80,7 +89,7 @@ func (c *Client) GetSyncRule(projectID, ruleID string) (*SyncRule, error) {
 			return &rules[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("sync rule", ruleID)
 }
 
 // UpdateSyncRule updates a sync rule.

@@ -42,7 +42,7 @@ output "overdue_certs" {
 
 ## Argument Reference
 
-- `kind` - (Optional) Filter by resource kind. Supported values: `secret`, `certificate`, `entra_credential`, `ssh_key`. Omit to return all kinds.
+- `kind` - (Optional) Filter by resource kind. Supported values: `secret`, `certificate`, `entra_credential`. Omit to return all kinds.
 - `environment_scope` - (Optional) Filter by environment scope (e.g. `staging`, `production`). Omit to return all environments.
 
 ## Attribute Reference

@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &ProjectCertificateTemplatesDataSource{}
@@ -97,11 +97,20 @@ func (d *ProjectCertificateTemplatesDataSource) Read(ctx context.Context, req da
 			ID:             types.StringValue(tmpl.ID),
 			Name:           types.StringValue(tmpl.Name),
 			Type:           types.StringValue(tmpl.Type),
-			ValidityPeriod: types.StringValue(tmpl.ValidityPeriod),
+			ValidityPeriod: types.StringValue(validityPeriod(tmpl.ValidityDays)),
 			KeyUsage:       keyUsageList,
 		})
 	}
 
 	data.Templates = tmplModels
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// validityPeriod renders the backend's validity_days in the duration format the certificate_template resource
+// accepts (e.g. 2160h for 90 days); "" when the template has no validity.
+func validityPeriod(days int) string {
+	if days <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("%dh", days*24)
 }

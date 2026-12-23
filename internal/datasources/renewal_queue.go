@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &RenewalQueueDataSource{}
@@ -86,7 +86,7 @@ func (d *RenewalQueueDataSource) Read(ctx context.Context, req datasource.ReadRe
 			ID:            types.StringValue(q.ID),
 			CertificateID: types.StringValue(q.CertificateID),
 			Status:        types.StringValue(q.Status),
-			RequestedAt:   types.StringValue(q.RequestedAt.Format(time.RFC3339)),
+			RequestedAt:   types.StringValue(q.CreatedAt.Format(time.RFC3339)),
 		})
 	}
 	data.Items = items

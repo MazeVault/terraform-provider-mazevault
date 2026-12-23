@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &SecretDataSource{}
@@ -36,7 +36,7 @@ func (d *SecretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 			"id": schema.StringAttribute{
 				Optional:            true,
 				Computed:            true,
-				MarkdownDescription: "Secret ID. Provide either `id` or both `project_id` + `key`.",
+				MarkdownDescription: "Secret ID. Provide either `id` or `project_id` + `key` + `environment`.",
 			},
 			"project_id": schema.StringAttribute{
 				Optional:            true,
@@ -52,8 +52,9 @@ func (d *SecretDataSource) Schema(_ context.Context, _ datasource.SchemaRequest,
 				MarkdownDescription: "Secret value.",
 			},
 			"environment": schema.StringAttribute{
+				Optional:            true,
 				Computed:            true,
-				MarkdownDescription: "Environment the secret belongs to.",
+				MarkdownDescription: "Environment the secret belongs to. Required with `project_id` + `key`.",
 			},
 			"version": schema.Int64Attribute{
 				Computed:            true,
@@ -93,7 +94,7 @@ func (d *SecretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 			resp.Diagnostics.AddError(
 				"Unknown id",
 				"The id attribute is not yet known (it references an unapplied value). "+
-					"Either provide a known id, or set both project_id and key to look up a secret.",
+					"Either provide a known id, or set project_id, key and environment to look up a secret.",
 			)
 			return
 		}
@@ -105,18 +106,25 @@ func (d *SecretDataSource) Read(ctx context.Context, req datasource.ReadRequest,
 		if data.ProjectID.IsNull() || data.ProjectID.ValueString() == "" {
 			resp.Diagnostics.AddError(
 				"Missing project_id",
-				"Either id or both project_id and key must be set to look up a secret.",
+				"Either id or project_id, key and environment must be set to look up a secret.",
 			)
 			return
 		}
 		if data.Key.IsNull() || data.Key.ValueString() == "" {
 			resp.Diagnostics.AddError(
 				"Missing key",
-				"Either id or both project_id and key must be set to look up a secret.",
+				"Either id or project_id, key and environment must be set to look up a secret.",
 			)
 			return
 		}
-		secret, err = d.client.GetSecret(data.ProjectID.ValueString(), data.Key.ValueString())
+		if data.Environment.IsNull() || data.Environment.IsUnknown() || data.Environment.ValueString() == "" {
+			resp.Diagnostics.AddError(
+				"Missing environment",
+				"A lookup by project_id and key also needs environment: a key names one secret per environment.",
+			)
+			return
+		}
+		secret, err = d.client.GetSecret(data.ProjectID.ValueString(), data.Key.ValueString(), data.Environment.ValueString())
 	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Secret Error", fmt.Sprintf("Unable to read secret: %s", err))

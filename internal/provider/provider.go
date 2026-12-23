@@ -9,14 +9,14 @@ import (
 	"strings"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
-	"github.com/MazeVault/maze-core/terraform-provider-mazevault/internal/datasources"
-	"github.com/MazeVault/maze-core/terraform-provider-mazevault/internal/resources"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
+	"mazevault.com/terraform-provider/internal/datasources"
+	"mazevault.com/terraform-provider/internal/resources"
 )
 
 // Ensure MazeVaultProvider satisfies various provider interfaces.
@@ -32,12 +32,10 @@ type MazeVaultProvider struct {
 
 // MazeVaultProviderModel describes the provider data model.
 type MazeVaultProviderModel struct {
-	ServerURL    types.String `tfsdk:"server_url"`
-	APIToken     types.String `tfsdk:"api_token"`
-	ClientID     types.String `tfsdk:"client_id"`
-	ClientSecret types.String `tfsdk:"client_secret"`
-	SkipTLS      types.Bool   `tfsdk:"skip_tls_verify"`
-	Timeout      types.String `tfsdk:"timeout"`
+	ServerURL types.String `tfsdk:"server_url"`
+	APIToken  types.String `tfsdk:"api_token"`
+	SkipTLS   types.Bool   `tfsdk:"skip_tls_verify"`
+	Timeout   types.String `tfsdk:"timeout"`
 }
 
 func (p *MazeVaultProvider) Metadata(ctx context.Context, req provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -54,15 +52,6 @@ func (p *MazeVaultProvider) Schema(ctx context.Context, req provider.SchemaReque
 			},
 			"api_token": schema.StringAttribute{
 				MarkdownDescription: "API token for authentication",
-				Optional:            true,
-				Sensitive:           true,
-			},
-			"client_id": schema.StringAttribute{
-				MarkdownDescription: "Service account client ID",
-				Optional:            true,
-			},
-			"client_secret": schema.StringAttribute{
-				MarkdownDescription: "Service account client secret",
 				Optional:            true,
 				Sensitive:           true,
 			},
@@ -105,20 +94,10 @@ func (p *MazeVaultProvider) Configure(ctx context.Context, req provider.Configur
 		apiToken = data.APIToken.ValueString()
 	}
 
-	clientID := os.Getenv("MAZEVAULT_CLIENT_ID")
-	if !data.ClientID.IsNull() {
-		clientID = data.ClientID.ValueString()
-	}
-
-	clientSecret := os.Getenv("MAZEVAULT_CLIENT_SECRET")
-	if !data.ClientSecret.IsNull() {
-		clientSecret = data.ClientSecret.ValueString()
-	}
-
-	if apiToken == "" && (clientID == "" || clientSecret == "") {
+	if apiToken == "" {
 		resp.Diagnostics.AddError(
 			"Missing Authentication",
-			"Either api_token or client_id/client_secret must be provided via configuration or environment variables",
+			"The api_token configuration or MAZEVAULT_API_TOKEN environment variable is required",
 		)
 		return
 	}
@@ -166,16 +145,7 @@ func (p *MazeVaultProvider) Configure(ctx context.Context, req provider.Configur
 		Transport: transport,
 	}
 
-	if apiToken != "" {
-		c.SetToken(apiToken)
-	} else if clientID != "" && clientSecret != "" {
-		// Exchange client credentials (OAuth2 client_credentials grant) for a bearer token.
-		if err := c.ClientCredentials(clientID, clientSecret); err != nil {
-			resp.Diagnostics.AddError("Authentication Error",
-				fmt.Sprintf("client_credentials grant failed: %s", err))
-			return
-		}
-	}
+	c.SetToken(apiToken)
 
 	// Pass the configured SDK client to all resources and data sources.
 	resp.ResourceData = c
@@ -193,7 +163,6 @@ func (p *MazeVaultProvider) Resources(ctx context.Context) []func() resource.Res
 		resources.NewSecretLinkResource,
 		resources.NewSharedSecretResource,
 		// Identity
-		resources.NewServiceIdentityResource,
 		resources.NewAPITokenResource,
 		// PKI
 		resources.NewCAResource,
@@ -220,18 +189,16 @@ func (p *MazeVaultProvider) Resources(ctx context.Context) []func() resource.Res
 		// Rotation & Deployments
 		resources.NewRotationConfigResource,
 		resources.NewRotationWorkflowResource,
-		resources.NewRotationTemplateResource,
 		resources.NewSecretRotationTargetResource,
-		resources.NewCertificateRotationTargetResource,
 		resources.NewDeploymentResource,
+		resources.NewAgentProjectBindingResource,
 		resources.NewCertificateRotationConfigResource,
+		resources.NewCertificateRotationTargetResource,
 		resources.NewEntraRotationConfigResource,
 		resources.NewEntraIntegrationScopeResource,
-		resources.NewProjectTemplateResource,
+		resources.NewEntraCredentialResource,
 		// Sync Rules
 		resources.NewSyncRuleResource,
-		// HSM/KMS Device Management
-		resources.NewHSMDeviceResource,
 		resources.NewTokenResource,
 	}
 }
@@ -248,6 +215,7 @@ func (p *MazeVaultProvider) DataSources(ctx context.Context) []func() datasource
 		// Organizations & Projects
 		datasources.NewOrganizationDataSource,
 		datasources.NewProjectDataSource,
+		datasources.NewProjectsDataSource,
 		// Audit & Rotation
 		datasources.NewAuditLogsDataSource,
 		datasources.NewRotationExecutionsDataSource,
@@ -264,11 +232,11 @@ func (p *MazeVaultProvider) DataSources(ctx context.Context) []func() datasource
 		// CA Accounts & Environments
 		datasources.NewCAAccountsDataSource,
 		datasources.NewEnvironmentsDataSource,
+		datasources.NewAgentsDataSource,
 		datasources.NewEntraAppRegistrationDataSource,
+		datasources.NewEntraApplicationDataSource,
 		// Secrets read-only
 		datasources.NewSecretDataSource,
-		// HSM/KMS Devices
-		datasources.NewHSMDevicesDataSource,
 		datasources.NewTokensDataSource,
 	}
 }

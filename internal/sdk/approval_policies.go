@@ -42,7 +42,7 @@ func (c *Client) GetApprovalPolicy(projectID, policyID string) (*ApprovalPolicy,
 			return &all[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("approval policy", policyID)
 }
 
 // UpdateApprovalPolicy updates an existing approval policy

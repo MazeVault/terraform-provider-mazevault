@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -106,12 +106,14 @@ func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				},
 			},
 			"project_id": schema.StringAttribute{
-				Description: "Parent project ID",
-				Required:    true,
+				Description:   "Parent project ID. Changing it destroys the secret (with its version history) and creates a new one.",
+				Required:      true,
+				PlanModifiers: replaceIfIDChanged,
 			},
 			"key": schema.StringAttribute{
-				Description: "Secret key/name",
-				Required:    true,
+				Description:   "Secret key/name. Changing it destroys the secret (with its version history) and creates a new one.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"value": schema.StringAttribute{
 				Description: "Legacy secret value input. This is marked sensitive, but Terraform still stores it in state. Prefer `value_wo` with Terraform 1.11+ or `generate` for new secrets.",
@@ -129,8 +131,9 @@ func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 			},
 			"environment": schema.StringAttribute{
-				Description: "Environment",
-				Required:    true,
+				Description:   "Environment. Changing it destroys the secret (with its version history) and creates a new one.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"ttl_hours": schema.Int64Attribute{
 				Description: "Time-to-live in hours",
@@ -187,23 +190,23 @@ func (r *SecretResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional:    true,
 				Attributes: map[string]schema.Attribute{
 					"length": schema.Int64Attribute{
-						Description: "Length of the generated value. Defaults to 40.",
+						Description: "Length of the generated value, 12 to 4096 characters (MazeVault refuses other lengths). Defaults to 30, raised by the minimum or lowered by the maximum length of the organization's password policy.",
 						Optional:    true,
 					},
 					"include_upper": schema.BoolAttribute{
-						Description: "Include uppercase letters. Defaults to true.",
+						Description: "Include uppercase letters. Defaults to the organization's password policy (true unless the policy switches them off).",
 						Optional:    true,
 					},
 					"include_lower": schema.BoolAttribute{
-						Description: "Include lowercase letters. Defaults to true.",
+						Description: "Include lowercase letters. Defaults to the organization's password policy (true unless the policy switches them off).",
 						Optional:    true,
 					},
 					"include_digits": schema.BoolAttribute{
-						Description: "Include digits. Defaults to true.",
+						Description: "Include digits. Defaults to the organization's password policy (true unless the policy switches them off).",
 						Optional:    true,
 					},
 					"include_symbols": schema.BoolAttribute{
-						Description: "Include DB/URL-safe symbols. Defaults to true.",
+						Description: "Include DB/URL-safe symbols. Defaults to the organization's password policy (true unless the policy switches them off).",
 						Optional:    true,
 					},
 					"excluded_chars": schema.StringAttribute{
@@ -368,6 +371,9 @@ func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, res
 	}
 
 	secret, err := r.client.GetSecretByID(state.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -385,7 +391,7 @@ func (r *SecretResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 
-	state.ProjectID = types.StringValue(secret.ProjectID)
+	state.ProjectID = sameFold(state.ProjectID, secret.ProjectID)
 	state.Key = types.StringValue(secret.Key)
 	state.Environment = types.StringValue(secret.Environment)
 	state.TTLHours = types.Int64Value(int64(secret.TTLHours))
@@ -503,8 +509,8 @@ func (r *SecretResource) Delete(ctx context.Context, req resource.DeleteRequest,
 		return
 	}
 
-	// An object that is already gone needs no deletion.
-	if err := r.client.DeleteSecret(state.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
+	err := ignoreNotFound(r.client.DeleteSecret(state.ID.ValueString()))
+	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error deleting secret",
 			"Could not delete secret, unexpected error: "+err.Error(),

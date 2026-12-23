@@ -6,12 +6,14 @@ import (
 
 // Integration represents an external system integration
 type Integration struct {
-	ID        string                 `json:"id"`
-	ProjectID string                 `json:"project_id"`
-	Name      string                 `json:"name"`
-	Type      string                 `json:"type"`
-	Provider  string                 `json:"provider"`
-	Config    map[string]interface{} `json:"config"`
+	ID        string `json:"id"`
+	ProjectID string `json:"project_id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Provider  string `json:"provider"`
+	// Environment is the environment the integration is bound to.
+	Environment string                 `json:"environment"`
+	Config      map[string]interface{} `json:"config"`
 }
 
 // ListIntegrations lists integrations for a project

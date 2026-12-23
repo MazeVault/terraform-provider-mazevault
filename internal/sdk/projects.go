@@ -4,7 +4,7 @@ import "net/http"
 
 // ListProjects retrieves all projects
 func (c *Client) ListProjects() ([]Project, error) {
-	req, err := c.newRequest(http.MethodGet, "/api/v1/projects", nil)
+	req, err := c.newRequest(http.MethodGet, "/api/v1/projects/", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) CreateProject(name, projectType, organizationID string) (*Proje
 		OrganizationID: organizationID,
 	}
 
-	req, err := c.newRequest(http.MethodPost, "/api/v1/projects", reqBody)
+	req, err := c.newRequest(http.MethodPost, "/api/v1/projects/", reqBody)
 	if err != nil {
 		return nil, err
 	}

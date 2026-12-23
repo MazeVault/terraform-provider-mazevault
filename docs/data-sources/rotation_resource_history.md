@@ -40,8 +40,9 @@ output "failed_executions" {
 
 ## Argument Reference
 
-- `kind` - (Required) Resource kind. Supported values: `secret`, `certificate`, `entra_credential`, `ssh_key`.
+- `kind` - (Required) Resource kind. Supported values: `secret`, `certificate`, `entra_credential`.
 - `resource_id` - (Required) UUID of the resource whose rotation history should be retrieved.
+- `limit` - (Optional) Maximum number of most recent executions to return. When unset the backend returns the 20 most recent.
 
 ## Attribute Reference
 
@@ -51,4 +52,4 @@ output "failed_executions" {
   - `status` - Execution status: `pending`, `running`, `success`, `failed`, or `skipped`.
   - `started_at` - RFC 3339 start timestamp. Empty string if not yet started.
   - `completed_at` - RFC 3339 completion timestamp. Empty string if still running.
-  - `error` - Error message if the execution failed. Empty string on success.
+  - `error` - Error message if the execution failed (the backend's `error_message`). Empty string on success.

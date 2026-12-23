@@ -2,6 +2,8 @@
 
 Top-level organization settings (name, plan, contact).
 
+MazeVault has a single organization. Creating this resource never adds another one: it takes over the existing organization and sets its name.
+
 ## Example Usage
 
 ```hcl
@@ -11,6 +13,10 @@ Top-level organization settings (name, plan, contact).
 ## Argument Reference
 
 Refer to the [Terraform Registry](https://registry.terraform.io/providers/MazeVault/mazevault/latest/docs/resources/organization) for the full list of supported arguments and attributes.
+
+## Delete
+
+The MazeVault API cannot delete organizations. `terraform destroy` removes the resource from Terraform state with a warning and sends no request; the organization remains in MazeVault.
 
 ## Import
 

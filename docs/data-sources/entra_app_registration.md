@@ -38,3 +38,5 @@ output "payments_primary_credential" {
 - `credentials` - All credentials, newest `end_date` first. Each entry exposes `id`, `key_id`, `display_name`, `credential_type` (`client_secret` or `certificate`), `is_primary`, `status`, `lifecycle_state`, `rotation_enabled`, `start_date`, `end_date`.
 
 The data source fails when the application is not present in the integration — select it with `mazevault_entra_integration_scope` and make sure a synchronisation has run.
+
+To create a credential that MazeVault rotates, pass `id` to [`mazevault_entra_credential`](../resources/entra_credential.md) instead of iterating over `primary_credential_id` / `secondary_credential_id`: those IDs change with every rotation and are known only once the application was synchronised. [`data.mazevault_entra_application`](entra_application.md) finds the `app_id` by display name.

@@ -42,9 +42,9 @@ arguments in state. Prefer `value_wo` or server-side `generate` for new secrets.
 
 ## Argument Reference
 
-- `project_id` (string, required) — Parent MazeVault project ID.
-- `key` (string, required) — Secret key/name.
-- `environment` (string, required) — Environment scope.
+- `project_id` (string, required, forces replacement) — Parent MazeVault project ID. The API cannot change it: a change **destroys the secret with its version history** and creates a new one, written again from the configuration (`generate` produces a new random value; a value rotated on the server reverts).
+- `key` (string, required, forces replacement) — Secret key/name. The API cannot change it: a change **destroys the secret with its version history** and creates a new one, written again from the configuration (`generate` produces a new random value; a value rotated on the server reverts).
+- `environment` (string, required, forces replacement) — Environment scope; keep it non-empty (the backend stores an empty one as `dev`, and the next plan would replace the secret). The API cannot change it: a change **destroys the secret with its version history** and creates a new one, written again from the configuration (`generate` produces a new random value; a value rotated on the server reverts).
 - `value` (string, optional, sensitive) — Legacy plaintext input. Mutually exclusive with `value_wo` and `generate`; stored in Terraform state.
 - `value_wo` (string, optional, sensitive, write-only) — Terraform 1.11+ write-only plaintext input. Mutually exclusive with `value` and `generate`; not stored in plan or state.
 - `value_wo_version` (number, optional) — Required when `value_wo` is set. Increment to resend/update the write-only secret value.

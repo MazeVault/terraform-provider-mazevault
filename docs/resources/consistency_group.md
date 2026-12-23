@@ -2,6 +2,8 @@
 
 Cross-environment secret parity monitor — alerts on drift between environments.
 
+Changing `project_id` plans a replacement of the group (the API cannot move a group to another project).
+
 ## Example Usage
 
 ```hcl

@@ -14,10 +14,10 @@ type ProjectTemplate struct {
 	ID               string                 `json:"id"`
 	OrganizationID   string                 `json:"organization_id"`
 	Name             string                 `json:"name"`
-	Description      string                 `json:"description"`
+	Description      string                 `json:"description,omitempty"`
 	Category         string                 `json:"category"`
 	Subtype          string                 `json:"subtype,omitempty"`
-	Version          string                 `json:"version"`
+	Version          string                 `json:"version,omitempty"`
 	ProtocolConfig   map[string]interface{} `json:"protocol_config,omitempty"`
 	EnvironmentRules map[string]interface{} `json:"environment_rules,omitempty"`
 	VariableSchema   []interface{}          `json:"variable_schema,omitempty"`
@@ -30,12 +30,17 @@ type ProjectTemplate struct {
 // without omitempty on purpose: an explicitly empty map/slice must reach the
 // backend so that a template can be reset to "{}" / "[]", while a nil value
 // serialises as null and leaves the stored document untouched.
+//
+// Description and Version are optional: the backend keeps the stored value when
+// the key is absent and clears it when it is "". A nil pointer omits the key, so
+// a caller that does not manage the field leaves it alone; a pointer to "" clears
+// it.
 type ProjectTemplateInput struct {
 	Name             string                 `json:"name"`
-	Description      string                 `json:"description"`
+	Description      *string                `json:"description,omitempty"`
 	Category         string                 `json:"category"`
 	Subtype          string                 `json:"subtype,omitempty"`
-	Version          string                 `json:"version"`
+	Version          *string                `json:"version,omitempty"`
 	ProtocolConfig   map[string]interface{} `json:"protocol_config"`
 	EnvironmentRules map[string]interface{} `json:"environment_rules"`
 	VariableSchema   []interface{}          `json:"variable_schema"`
@@ -67,7 +72,7 @@ func (c *Client) GetOrgProjectTemplate(organizationID, templateID string) (*Proj
 			return &templates[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("project template", templateID)
 }
 
 // CreateOrgProjectTemplate creates a project template. For Category "certificates"

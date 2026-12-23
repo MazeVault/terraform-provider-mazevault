@@ -3,6 +3,7 @@ package mazevault
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
 // ========================
@@ -11,14 +12,15 @@ import (
 
 // ProjectCA represents a project-level internal Certificate Authority
 type ProjectCA struct {
-	ID         string  `json:"id"`
-	ProjectID  *string `json:"project_id,omitempty"`
-	Name       string  `json:"name"`
-	Type       string  `json:"type"`
-	Status     string  `json:"status"`
-	ValidUntil string  `json:"valid_until"`
-	OCSPURL    string  `json:"ocsp_url"`
-	CRLURL     string  `json:"crl_url"`
+	ID        string  `json:"id"`
+	ProjectID *string `json:"project_id,omitempty"`
+	Name      string  `json:"name"`
+	Type      string  `json:"type"`
+	Status    string  `json:"status"`
+	// ValidUntil is the CA certificate's expiry (backend field "not_after", RFC 3339).
+	ValidUntil string `json:"not_after"`
+	OCSPURL    string `json:"ocsp_url"`
+	CRLURL     string `json:"crl_url"`
 }
 
 // InitializeProjectCARequest is the request body for initializing a project CA
@@ -110,6 +112,7 @@ type InternalCA struct {
 	IsRoot       bool   `json:"is_root"`
 	CRLURL       string `json:"crl_url"`
 	OCSPURL      string `json:"ocsp_url"`
+	SCEPEnabled  bool   `json:"scep_enabled"`
 }
 
 // InitializeInternalCARequest is the payload for creating an organization's
@@ -163,34 +166,68 @@ func (c *Client) DeleteInternalCA(orgID string) error {
 	return c.Do(r, nil)
 }
 
+// SCEPChallenge is a CA's new SCEP challenge, returned only once.
+type SCEPChallenge struct {
+	Challenge string `json:"challenge"`
+	SCEPPath  string `json:"scep_path"`
+}
+
+// EnableCASCEP turns SCEP enrolment on for a CA with a new challenge, replacing any previous one.
+func (c *Client) EnableCASCEP(caID string) (*SCEPChallenge, error) {
+	r, err := c.newRequest(http.MethodPost, "/api/v1/ca/"+caID+"/scep-challenge", nil)
+	if err != nil {
+		return nil, err
+	}
+	var resp SCEPChallenge
+	if err := c.Do(r, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// DisableCASCEP turns SCEP enrolment off for a CA.
+func (c *Client) DisableCASCEP(caID string) error {
+	r, err := c.newRequest(http.MethodDelete, "/api/v1/ca/"+caID+"/scep-challenge", nil)
+	if err != nil {
+		return err
+	}
+	return c.Do(r, nil)
+}
+
 // ========================
 // Certificate Templates
 // ========================
 
 // CertificateTemplate represents a certificate template
 type CertificateTemplate struct {
-	ID             string   `json:"id"`
-	OrganizationID string   `json:"organization_id,omitempty"`
-	ProjectID      *string  `json:"project_id,omitempty"`
-	Name           string   `json:"name"`
-	Type           string   `json:"type"`
-	ValidityPeriod string   `json:"validity_period"`
-	KeyUsage       []string `json:"key_usage"`
-	ChallengeType  string   `json:"challenge_type,omitempty"`
+	ID             string  `json:"id"`
+	OrganizationID string  `json:"organization_id,omitempty"`
+	ProjectID      *string `json:"project_id,omitempty"`
+	Name           string  `json:"name"`
+	// Type is the certificate type (backend field "cert_type").
+	Type          string   `json:"cert_type"`
+	ValidityDays  int      `json:"validity_days"`
+	KeyUsage      []string `json:"key_usage"`
+	ChallengeType string   `json:"challenge_type,omitempty"`
+	// Deprecated: the backend has no validity period string; use ValidityDays.
+	ValidityPeriod string `json:"-"`
 }
 
 // CreateCertificateTemplateRequest is the request body for creating a template
 type CreateCertificateTemplateRequest struct {
-	Name           string   `json:"name"`
-	Type           string   `json:"type"`
-	ValidityPeriod string   `json:"validity_period"`
-	KeyUsage       []string `json:"key_usage,omitempty"`
-	ChallengeType  string   `json:"challenge_type,omitempty"`
+	Name string `json:"name"`
+	// Type is the certificate type (backend field "cert_type").
+	Type          string   `json:"cert_type"`
+	ValidityDays  int      `json:"validity_days,omitempty"`
+	KeyUsage      []string `json:"key_usage,omitempty"`
+	ChallengeType string   `json:"challenge_type,omitempty"`
+	// Deprecated: never sent (the backend has no validity period string); use ValidityDays.
+	ValidityPeriod string `json:"-"`
 }
 
 // CreateCertificateTemplate creates a certificate template
 func (c *Client) CreateCertificateTemplate(req *CreateCertificateTemplateRequest) (*CertificateTemplate, error) {
-	r, err := c.newRequest(http.MethodPost, "/api/v1/certificate-templates", req)
+	r, err := c.newRequest(http.MethodPost, "/api/v1/certificate-templates/", req)
 	if err != nil {
 		return nil, err
 	}
@@ -201,24 +238,20 @@ func (c *Client) CreateCertificateTemplate(req *CreateCertificateTemplateRequest
 	return &resp, nil
 }
 
-// CreateProjectCertificateTemplate creates a certificate template scoped to a project
-func (c *Client) CreateProjectCertificateTemplate(projectID string, req *CreateCertificateTemplateRequest) (*CertificateTemplate, error) {
-	r, err := c.newRequest(http.MethodPost, "/api/v1/projects/"+projectID+"/certificate-templates", req)
-	if err != nil {
-		return nil, err
-	}
-	var resp CertificateTemplate
-	if err := c.Do(r, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+// CreateProjectCertificateTemplate always returns ErrNotSupported: the server has no route to create a template in a
+// project, so no request is sent.
+//
+// Deprecated: create the template with CreateOrgCertificateTemplate and assign it with
+// AssignCertificateTemplateToProject.
+func (c *Client) CreateProjectCertificateTemplate(projectID string, _ *CreateCertificateTemplateRequest) (*CertificateTemplate, error) {
+	return nil, fmt.Errorf("create certificate template in project %s: %w", projectID, ErrNotSupported)
 }
 
 // CreateOrgCertificateTemplate creates an organization-scoped certificate template.
 // Certificate templates are org-scoped entities; they are then assigned to
 // certificate-management projects via AssignCertificateTemplateToProject.
 func (c *Client) CreateOrgCertificateTemplate(organizationID string, req *CreateCertificateTemplateRequest) (*CertificateTemplate, error) {
-	r, err := c.newRequest(http.MethodPost, "/api/v1/certificate-templates/?organization_id="+organizationID, req)
+	r, err := c.newRequest(http.MethodPost, "/api/v1/certificate-templates/?organization_id="+url.QueryEscape(organizationID), req)
 	if err != nil {
 		return nil, err
 	}
@@ -312,20 +345,25 @@ type Certificate struct {
 	// ChainSource reports where the effective chain came from: "stored", "inventory" or "none".
 	ChainSource string `json:"chain_source,omitempty"`
 	// ChainComplete is true when the effective chain terminates at a self-signed root.
-	ChainComplete           bool    `json:"chain_complete,omitempty"`
-	PrivateKeyPEM           string  `json:"private_key_pem,omitempty"`
-	Status                  string  `json:"status"`
-	ExpiresAt               string  `json:"expiry_date"`
+	ChainComplete bool   `json:"chain_complete,omitempty"`
+	PrivateKeyPEM string `json:"private_key_pem,omitempty"`
+	Status        string `json:"status"`
+	ExpiresAt     string `json:"expiry_date"`
+	// CertificateType is the certificate subtype, for example "server", "client" or "ca".
+	CertificateType string `json:"certificate_type,omitempty"`
+	// ThumbprintSHA256 is the SHA-256 of the certificate DER in lowercase hex.
+	ThumbprintSHA256        string  `json:"thumbprint_sha256,omitempty"`
 	ProjectID               *string `json:"project_id,omitempty"`
 	TemplateID              *string `json:"template_id,omitempty"`
 	OrganizationCAAccountID *string `json:"organization_ca_account_id,omitempty"`
-	// CertificateType is the certificate subtype (for example "ssl_tls"), or "pgp" when the
-	// record holds an OpenPGP key: then CertificatePEM is the ASCII-armored public key,
-	// SerialNumber the key ID and CommonName the primary user ID.
-	CertificateType string `json:"certificate_type,omitempty"`
-	// ThumbprintSHA256 identifies the certificate (SHA-256 of its DER, lowercase hex). Serial
-	// numbers are unique per issuer only; this value is unique per certificate.
-	ThumbprintSHA256 string `json:"thumbprint_sha256,omitempty"`
+	// KeySize is the size in bits of the certificate's public key as reported by the backend.
+	KeySize int `json:"key_size,omitempty"`
+	// Orchestrator Mode key custody (response side of the mazevault_certificate key_* attributes).
+	PrivateKeyStorageMode   string  `json:"private_key_storage_mode,omitempty"`
+	PrivateKeyIntegrationID *string `json:"private_key_integration_id,omitempty"`
+	PrivateKeyExternalPath  string  `json:"private_key_external_path,omitempty"`
+	// Metadata carries renewed_to, the successor a renewal created (see SuccessorID).
+	Metadata map[string]interface{} `json:"metadata,omitempty"`
 }
 
 // SubmitCSRRequest is the request body for submitting a CSR
@@ -444,15 +482,36 @@ func (c *Client) ListProjectCertificates(projectID string) ([]Certificate, error
 
 // GroupMapping maps an identity provider group to a MazeVault role
 type GroupMapping struct {
-	ID        string `json:"id"`
-	GroupName string `json:"group_name"`
-	RoleID    string `json:"role_id"`
+	ID               string `json:"id"`
+	ProviderID       string `json:"provider_id,omitempty"`
+	GroupExternalID  string `json:"group_external_id"`
+	GroupDisplayName string `json:"group_display_name,omitempty"`
+	RoleID           string `json:"role_id"`
+	OrganizationID   string `json:"organization_id,omitempty"`
+	ProjectID        string `json:"project_id,omitempty"`
+	// Deprecated: group mappings have no environment; the role applies in every environment of the mapping's
+	// scope and the backend no longer returns one, so Environment is always empty.
+	Environment string `json:"environment,omitempty"`
+	Source      string `json:"source,omitempty"`
+	AutoSync    bool   `json:"auto_sync,omitempty"`
+	// Deprecated: the backend has no group_name; use GroupExternalID and GroupDisplayName.
+	GroupName string `json:"-"`
 }
 
 // CreateGroupMappingRequest is the request body for creating a group mapping
 type CreateGroupMappingRequest struct {
-	GroupName string `json:"group_name"`
-	RoleID    string `json:"role_id"`
+	ProviderID       string `json:"provider_id,omitempty"`
+	GroupExternalID  string `json:"group_external_id,omitempty"`
+	GroupDisplayName string `json:"group_display_name,omitempty"`
+	RoleID           string `json:"role_id"`
+	OrganizationID   string `json:"organization_id,omitempty"`
+	ProjectID        string `json:"project_id,omitempty"`
+	// Deprecated: group mappings have no environment; the backend rejects a non-empty Environment with 400 rather
+	// than widen the mapping silently.
+	Environment string `json:"environment,omitempty"`
+	Source      string `json:"source,omitempty"`
+	// Deprecated: never sent (the backend has no group_name); use GroupExternalID and GroupDisplayName.
+	GroupName string `json:"-"`
 }
 
 // CreateGroupMapping creates a group → role mapping
@@ -492,7 +551,7 @@ func (c *Client) GetGroupMapping(id string) (*GroupMapping, error) {
 			return &all[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("group mapping", id)
 }
 
 // DeleteGroupMapping deletes a group mapping
@@ -515,7 +574,7 @@ func (c *Client) GetRole(id string) (*Role, error) {
 			return &all[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("role", id)
 }
 
 // ========================
@@ -537,7 +596,7 @@ type CertificateRequest struct {
 
 // ListProjectCSRs lists certificate signing requests for a project
 func (c *Client) ListProjectCSRs(projectID string) ([]CertificateRequest, error) {
-	r, err := c.newRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/certificate-requests", nil)
+	r, err := c.newRequest(http.MethodGet, "/api/v1/projects/"+projectID+"/csr", nil)
 	if err != nil {
 		return nil, err
 	}

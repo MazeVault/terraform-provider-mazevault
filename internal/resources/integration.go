@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -12,6 +11,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &IntegrationResource{}
@@ -87,8 +87,10 @@ func (r *IntegrationResource) Metadata(_ context.Context, req resource.MetadataR
 func (r *IntegrationResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		Attributes: map[string]schema.Attribute{
-			"id":            schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"project_id":    schema.StringAttribute{Required: true},
+			"id": schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"project_id": schema.StringAttribute{Required: true, Description: "Changing it re-creates the integration.",
+				PlanModifiers: replaceIfIDChanged,
+			},
 			"name":          schema.StringAttribute{Required: true},
 			"type":          schema.StringAttribute{Required: true},
 			"provider_name": schema.StringAttribute{Required: true},
@@ -113,17 +115,21 @@ func (r *IntegrationResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Optional:            true,
 				MarkdownDescription: "Interactive auth method (e.g. `on_behalf_of`). When `on_behalf_of`, tenant/client credentials are injected server-side from the SSO configuration.",
 			},
-			"azure_org":               schema.StringAttribute{Optional: true},
-			"azure_project":           schema.StringAttribute{Optional: true},
-			"azure_pat":               schema.StringAttribute{Optional: true, Sensitive: true},
-			"azure_mode":              schema.StringAttribute{Optional: true},
-			"azure_variable_group_id": schema.StringAttribute{Optional: true},
-			"azure_repo":              schema.StringAttribute{Optional: true},
-			"azure_branch":            schema.StringAttribute{Optional: true},
-			"azure_file_path":         schema.StringAttribute{Optional: true},
+			"azure_org":               schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_project":           schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_pat":               schema.StringAttribute{Optional: true, Sensitive: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_mode":              schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_variable_group_id": schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_repo":              schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_branch":            schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
+			"azure_file_path":         schema.StringAttribute{Optional: true, DeprecationMessage: azureDevOpsDeprecation},
 		},
 	}
 }
+
+// azureDevOpsDeprecation marks the typed Azure DevOps fields: the API refuses Azure DevOps
+// integrations since #118656; the fields go in the next major version of the provider.
+const azureDevOpsDeprecation = "Azure DevOps integrations are no longer supported and the API refuses them; this attribute will be removed in the next major version of the provider."
 
 func (r *IntegrationResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
@@ -175,7 +181,13 @@ func (r *IntegrationResource) Read(ctx context.Context, req resource.ReadRequest
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	// Restore core fields from API response.
+	// Restore core fields from API response (project and environment too, so an imported integration is complete).
+	if it.ProjectID != "" {
+		data.ProjectID = types.StringValue(it.ProjectID)
+	}
+	if it.Environment != "" {
+		data.Environment = types.StringValue(it.Environment)
+	}
 	data.Name = types.StringValue(it.Name)
 	data.Type = types.StringValue(it.Type)
 	data.Provider = types.StringValue(it.Provider)
@@ -231,7 +243,7 @@ func (r *IntegrationResource) Delete(ctx context.Context, req resource.DeleteReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DeleteIntegration(data.ProjectID.ValueString(), data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteIntegration(data.ProjectID.ValueString(), data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete Integration Error", err.Error())
 		return
 	}

@@ -1,127 +1,101 @@
 # mazevault_certificate_rotation_target
 
-Deployment target of a managed certificate: where the certificate (and key) is written on issuance and every renewal, and how the consuming service is reloaded and verified.
+Deployment target of a certificate: where the renewed certificate (and, by `content_mode`, its chain and private key) is delivered after every renewal and on a manual sync. This is the certificate counterpart of `mazevault_secret_rotation_target` and the **only delivery mechanism the renewal runs** — the `post_rotation_actions` of `mazevault_certificate_rotation_config` are notifications (webhook, Spring actuator, agent command, IIS recycle) and cannot carry certificate material.
 
-Target types: `agent_file`, `agent_keystore`, `agent_truststore`, `agent_container_file`, `kubernetes_secret`, `secret_manager`, `database`, `weblogic`.
+Each target projects a rotation resource of kind `certificate_deployment` (`rotation_resource_id`), the handle the rotation dashboards, approval policies (`trigger_type = "certificate_deployment"`) and `data.mazevault_rotation_resources` use.
 
 ## Example Usage
 
 ```hcl
-# nginx on a host with a MazeVault agent: write PEM + key, reload nginx,
-# verify the served certificate on :443 and roll back on mismatch.
-resource "mazevault_certificate_rotation_target" "nginx" {
+# Renewed certificate (full chain + key) into the project's Azure Key Vault integration.
+resource "mazevault_certificate_rotation_target" "kv" {
   certificate_id = mazevault_certificate.web.id
-  target_type    = "agent_file"
-  agent_id       = var.web_agent_id
+  target_type    = "secret_manager"
+  integration_id = mazevault_integration.kv.id # must be an integration of the certificate's project
   content_mode   = "full_chain_with_key"
 
   target_config_json = jsonencode({
-    file = {
-      cert_path        = "/etc/nginx/ssl/www.example.com.pem"
-      key_path         = "/etc/nginx/ssl/www.example.com.key"
-      file_permissions = "0640"
-      owner_user       = "root"
-      owner_group      = "nginx"
-      reload = {
-        type   = "nginx_reload"
-        verify = { port = 443, sni = "www.example.com" }
-      }
+    secret_manager = {
+      target_secret_name = "web-tls"
     }
   })
 }
 
-# Certificate bind-mounted into a container; reload the container with SIGHUP
-# only inside the maintenance window (files are written immediately).
-resource "mazevault_certificate_rotation_target" "dafos_web" {
-  certificate_id = mazevault_certificate.dafos.id
-  target_type    = "agent_container_file"
-  agent_id       = var.dafos_agent_id
-
-  target_config_json = jsonencode({
-    container_file = {
-      container      = "dafos-web"
-      host_path      = "/opt/dafos/nginx/ssl"
-      container_path = "/etc/nginx/ssl"
-      file = {
-        cert_path = "/opt/dafos/nginx/ssl/site.pem"
-        key_path  = "/opt/dafos/nginx/ssl/site.key"
-      }
-      reload = { type = "docker_signal", container = "dafos-web", signal = "HUP", defer_to_window = true }
-    }
-  })
-
-  deployment_window_json = jsonencode({
-    days = ["Sat", "Sun"], from = "02:00", to = "04:00", time_zone = "Europe/Prague"
-  })
-}
-
-# Issuer chain into the host's system trust anchors.
-resource "mazevault_certificate_rotation_target" "anchors" {
-  certificate_id = mazevault_certificate.internal_ca_leaf.id
-  target_type    = "agent_truststore"
-  agent_id       = var.app_agent_id
+# Public chain of a certificate issued from an uploaded CSR (MazeVault never held its key) into another MazeVault
+# project as a secret. The caller needs secret:write in the target project.
+resource "mazevault_certificate_rotation_target" "cross_project" {
+  certificate_id = mazevault_certificate.uploaded_csr.id
+  target_type    = "secret_manager"
   content_mode   = "public_chain"
 
   target_config_json = jsonencode({
-    trust_store = { store_type = "system" }
+    secret_manager = {
+      target_project_id  = mazevault_project.payments.id
+      target_environment = "dev"
+      target_secret_name = "PARTNER_TLS_CHAIN"
+    }
+  })
+}
+
+# PEM files on an agent host, with a reload.
+resource "mazevault_certificate_rotation_target" "nginx" {
+  certificate_id = mazevault_certificate.web.id
+  target_type    = "agent_file"
+  agent_id       = var.agent_id
+
+  target_config_json = jsonencode({
+    file = {
+      cert_path            = "/etc/nginx/tls/web.crt"
+      key_path             = "/etc/nginx/tls/web.key"
+      file_permissions     = "0640"
+      post_install_command = "systemctl reload nginx"
+    }
   })
 }
 ```
 
 ## Argument Reference
 
-- `certificate_id` (Required, ForceNew) — UUID of the managed certificate.
-- `target_type` (Required, ForceNew) — see the list above.
-- `agent_id` (Optional) — required for agent-backed types.
-- `integration_id`, `database_integration_id` (Optional) — for secret-manager / Kubernetes / database targets.
-- `content_mode` (Optional, default `full_chain_with_key`) — `public_only`, `public_chain`, `full_chain_with_key`, `key_only`, `custom`. For an OpenPGP key only `public_only` and `key_only` are accepted (see below).
-- `target_config_json` (Required) — JSON object following the backend `TargetConfiguration` union. Reload strategy types: `none`, `systemd_reload`, `systemd_restart`, `nginx_reload`, `apache_graceful`, `haproxy_reload`, `docker_signal`, `docker_exec`, `docker_restart`, `command`; optional `verify = { host, port, sni, timeout_seconds }`; `defer_to_window = true` postpones the reload to the deployment window.
-- `deployment_window_json` (Optional) — `{ days, from, to, time_zone }`; `from`/`to` are `HH:MM`, windows may wrap midnight.
-- `enabled`, `sync_on_renewal` (Optional, default `true`), `priority` (Optional, default `0`).
+- `certificate_id` - (Required) Certificate the target belongs to. A refresh stores the current certificate of its renewal lineage (see [Automatic renewal](#automatic-renewal)). Changing it to a certificate of another lineage forces a new target; an id of the same lineage (a predecessor) is an in-place change.
+- `target_type` - (Required, ForceNew) Delivery mechanism: `secret_manager`, `kubernetes_secret`, `agent_keystore`, `agent_file`, `database` (Oracle wallet), `weblogic` or `web_server` (switches the https binding of an IIS site on the agent host). The backend refuses `load_balancer` with the working alternative (an agent file / keystore target), so the provider rejects it at plan time.
+- `integration_id` - (Optional, ForceNew) `secret_manager` integration (Azure Key Vault) that receives the certificate. It must belong to the certificate's own project; the backend refuses a foreign one.
+- `agent_id` - (Optional, ForceNew) Agent on the destination host; required by `agent_keystore`, `agent_file`, `database`, `weblogic` and `web_server` (checked at plan time).
+- `database_integration_id` - (Optional, ForceNew) Database integration of a `database` target.
+- `content_mode` - (Optional) `full_chain_with_key` (default), `public_chain`, `public_only`, `key_only` or `custom`. A certificate whose private key MazeVault does not hold (custody `none`, for example issued from an uploaded CSR) can only use the public modes — the renewal fails the target otherwise.
+- `target_config_json` - (Required) Type-specific configuration as a JSON object (`jsonencode()`), keyed by section:
+  - `secret_manager`: `target_secret_name` (the Key Vault secret / MazeVault secret key), `target_project_id` and `target_environment` (MazeVault project destination when `integration_id` is not set), `sync_certificate`, `sync_private_key`, `sync_ca_bundle`, `auto_sync_on_renewal`.
+  - `kubernetes`: `namespace`, `secret_name`, `secret_type`, `cert_key`, `key_key`, `chain_key`, `create_if_missing`.
+  - `keystore`: `keystore_path`, `keystore_type` (`jks`, `pkcs12`, `windows_my`, `windows_root`, `windows_ca`), `alias`, `password_ref`, `backup_enabled`, `backup_retention_days`, `post_install_command`.
+  - `file`: `cert_path`, `key_path`, `chain_path`, `bundle_path`, `file_permissions`, `owner_user`, `owner_group`, `post_install_command`.
+  - `database`: `wallet_path` and the Oracle wallet options; `weblogic`: the admin server options; `web_server`: `server_type = "iis"` with `iis_site_name`, optional `iis_binding` and `iis_sni_hostname`.
+
+  The plan refuses what the backend would refuse when the target is saved: an `agent_keystore` target without a `keystore` section (or without `keystore_path` for JKS / PKCS12), a `secret_manager` target without `integration_id` or `secret_manager.target_project_id`, or without a secret name (`target_secret_name`; `target_secret_id` only for a MazeVault project destination), a `database` target without `wallet_path` or for another engine than Oracle, a `weblogic` target the backend's WebLogic checks refuse, and a `web_server` target without a `web_server` section or with a `server_type` other than `iis` (nginx and Apache use an `agent_file` target with a reload command; the site name and binding formats are checked by the backend on apply). A password reference (`password_ref`, `wallet_password_ref`, `admin_password_ref`, `trust_store_password_ref`, ...) with `source = "static"` is refused as well: its `secret_path` is the password itself and would be stored in the plan and the state — reference a MazeVault secret (`source = "mazevault"`, `secret_id`) or a Key Vault secret (`source = "keyvault"`, `integration_id`, `secret_path`). A key the backend's typed sections do not have (a typo) is dropped by the backend; the apply then fails and names it (a created target is kept as tainted and replaced by the next apply).
+- `format_mode` - (Optional) Only `auto` (default: the format follows the destination). The backend has no explicit format conversion.
+- `conflict_strategy` - (Optional) `inherit` (default), `overwrite`, `skip` or `fail`.
+- `enabled` - (Optional) Defaults to `true`. An update sends only the changed fields, so a legacy target with a configuration the backend no longer accepts can still be disabled.
+- `sync_on_renewal` - (Optional) Defaults to `true`; `false` leaves only manual syncs.
+- `priority` - (Optional) Delivery order among the certificate's targets, lower first. Defaults to 0.
 
 ## Attribute Reference
 
-- `id` — UUID of the target.
-- `last_sync_status` — outcome of the last deployment (`synced`, `deployed_reload_deferred`, `failed`).
+- `id` - Target UUID.
+- `rotation_resource_id` - UUID of the target's rotation resource (kind `certificate_deployment`).
+- `last_sync_status`, `last_sync_at`, `last_sync_error` - Outcome of the last delivery (empty before the first one).
 
-## OpenPGP Keys
+## Automatic renewal
 
-A certificate record of type `pgp` (an imported OpenPGP key) is deployed as **one ASCII-armored
-block per target**: `content_mode = "public_only"` delivers the public key, `"key_only"` the
-private key. The provider default `full_chain_with_key` is refused for such a record, so set
-`content_mode` explicitly; use two targets when a host needs both blocks. Supported target
-types are `agent_file`, `agent_container_file`, `kubernetes_secret` (`secret_type = "Opaque"`
-with an explicit `cert_key` / `key_key` data key) and `secret_manager`. Keystore, trust store,
-wallet and WebLogic targets hold X.509 certificates and are rejected, as is `reload.verify`.
+A renewal moves the target (same `id`) to the successor certificate. A refresh finds it there and stores the successor in `certificate_id` — the same value `mazevault_certificate.<name>.id` holds after the certificate's own refresh — so the plan stays empty, the next apply updates the target on the successor, and `terraform destroy` deletes it there (also when the state still names the predecessor). A create or update that meets a certificate superseded in the meantime (`409 certificate_superseded`) is repeated on the successor the backend names.
 
-```hcl
-resource "mazevault_certificate_rotation_target" "partner_public_key" {
-  certificate_id = var.partner_openpgp_key_id
-  target_type    = "agent_file"
-  agent_id       = var.app_agent_id
-  content_mode   = "public_only"
+When the renewal was told not to transfer deployment targets, the target stays on the superseded certificate: a refresh keeps it there, a configuration naming the successor creates a new target on the successor, and destroying the old one finishes with a warning (the superseded certificate accepts no changes and no longer delivers to it).
 
-  target_config_json = jsonencode({
-    file = {
-      cert_path        = "/etc/payments/keys/partner-public.asc"
-      file_permissions = "0644"
-    }
-  })
-}
+Reference the certificate resource (`certificate_id = mazevault_certificate.<name>.id`). A literal id of a predecessor stays an in-place change on every plan, because the refresh stores the current certificate.
 
-resource "mazevault_certificate_rotation_target" "signing_private_key" {
-  certificate_id = var.signing_openpgp_key_id
-  target_type    = "agent_file"
-  agent_id       = var.app_agent_id
-  content_mode   = "key_only"
+## Drift
 
-  target_config_json = jsonencode({
-    file = {
-      key_path         = "/etc/payments/keys/signing-private.asc"
-      file_permissions = "0600"
-    }
-  })
-}
+The backend stores `target_config` in a typed structure and answers every field of the section you configured; the fields you did not write come back as their zero values (`""`, `false`) and are **not** reported as drift. A field changed on the server (in the UI, by a sync) is: the plan then restores your document. An imported target stores the document without the zero-valued fields, so the first plan after an import changes `target_config_json` in place only when your configuration spells out such a field.
+
+## Import
+
 ```
-
-A passphrase-protected private key is delivered protected; MazeVault never holds the passphrase.
+terraform import mazevault_certificate_rotation_target.example <certificate_id>/<target_id>
+```

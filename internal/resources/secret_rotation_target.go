@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
@@ -14,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &SecretRotationTargetResource{}
@@ -221,7 +221,7 @@ func (r *SecretRotationTargetResource) Read(ctx context.Context, req resource.Re
 	data.SyncOnSuccess = types.BoolValue(target.SyncOnSuccess)
 	data.VerificationMode = types.StringValue(target.VerificationMode)
 	data.RecoveryPolicy = types.StringValue(target.RecoveryPolicy)
-	data.BindingRef = types.StringValue(target.BindingRef)
+	data.BindingRef = readString(data.BindingRef, target.BindingRef)
 	data.LastDeliveryStatus = types.StringValue(target.LastDeliveryStatus)
 
 	// Round-trip the config as JSON so state drift detection works.

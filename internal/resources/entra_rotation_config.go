@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -14,11 +13,14 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &EntraRotationConfigResource{}
 var _ resource.ResourceWithImportState = &EntraRotationConfigResource{}
+var _ resource.ResourceWithModifyPlan = &EntraRotationConfigResource{}
 
 // NewEntraRotationConfigResource returns a new mazevault_entra_rotation_config resource.
 func NewEntraRotationConfigResource() resource.Resource {
@@ -30,6 +32,10 @@ func NewEntraRotationConfigResource() resource.Resource {
 //
 // Because the backend has no hard-delete endpoint, Destroy disables rotation
 // (rotation_enabled = false) and removes the resource from Terraform state.
+//
+// The configuration is stored on the credential row itself. A rotation replaces the credential by a successor (new
+// id) that inherits the configuration, and the predecessor's rotation resource names it (successor_credential_id);
+// every operation addresses the current credential of credential_id's rotation lineage.
 type EntraRotationConfigResource struct {
 	client *mazevault.Client
 }
@@ -49,7 +55,9 @@ type EntraRotationConfigModel struct {
 	StagedRotationEnabled    types.Bool                `tfsdk:"staged_rotation_enabled"`
 	SoakWindowHours          types.Int64               `tfsdk:"soak_window_hours"`
 	// Computed.
-	LastRotatedAt types.String `tfsdk:"last_rotated_at"`
+	LastRotatedAt     types.String `tfsdk:"last_rotated_at"`
+	AppRegistrationID types.String `tfsdk:"app_registration_id"`
+	LineageID         types.String `tfsdk:"lineage_id"`
 }
 
 func (r *EntraRotationConfigResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -63,21 +71,23 @@ func (r *EntraRotationConfigResource) Schema(_ context.Context, _ resource.Schem
 			"lead time before expiry, Key Vault write-back, Spring Boot endpoint refresh, " +
 			"staged rotation soak windows, and post-rotation webhook/agent actions.\n\n" +
 			"> **No hard-delete:** Destroying this resource sets `rotation_enabled = false` " +
-			"and removes it from Terraform state.  The backend record is not deleted.",
+			"and removes it from Terraform state.  The backend record is not deleted.\n\n" +
+			"A rotation replaces the credential by a successor (new id) that carries this configuration on; a refresh " +
+			"follows it and stores the successor in `credential_id`, so the plan stays empty while `credential_id` references " +
+			"`mazevault_entra_credential.<name>.id`, and destroy disables rotation on the current credential.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
-				Description: "Derived ID — equal to `credential_id`.",
+				Description: "Derived ID — the current credential of the rotation lineage (equal to `credential_id` after a refresh).",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"credential_id": schema.StringAttribute{
-				Required:    true,
-				Description: "The UUID of the Entra credential (app registration client secret or certificate) to configure. Changing this forces resource replacement.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
+				Required: true,
+				Description: "The UUID of the Entra credential (app registration client secret or certificate) to configure. A refresh " +
+					"stores the current credential of its rotation lineage. Changing it to a credential of another lineage forces " +
+					"resource replacement.",
 			},
 			"rotation_enabled": schema.BoolAttribute{
 				Optional:    true,
@@ -147,6 +157,17 @@ func (r *EntraRotationConfigResource) Schema(_ context.Context, _ resource.Schem
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
+			"app_registration_id": schema.StringAttribute{
+				Computed:      true,
+				Description:   "MazeVault ID of the credential's application registration.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
+			"lineage_id": schema.StringAttribute{
+				Computed: true,
+				Description: "Rotation lineage of the credential (the ID of the first credential of its rotation chain). With " +
+					"`app_registration_id` it finds the current credential after the credentials in between were cleaned up.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
+			},
 		},
 		Blocks: map[string]schema.Block{
 			"post_rotation_actions": schema.ListNestedBlock{
@@ -174,7 +195,8 @@ func (r *EntraRotationConfigResource) Schema(_ context.Context, _ resource.Schem
 						"on_failure": schema.StringAttribute{
 							Optional:    true,
 							Computed:    true,
-							Description: "Behaviour on failure: `continue`, `abort`, or `retry`. Defaults to `continue`.",
+							Description: entraOnFailureDescription,
+							Validators:  []validator.String{OneOfString(postActionOnFailureValues...)},
 						},
 						"gateway_id": schema.StringAttribute{
 							Optional:    true,
@@ -220,15 +242,55 @@ func (r *EntraRotationConfigResource) Create(ctx context.Context, req resource.C
 		return
 	}
 
-	cfg, err := r.client.ConfigureEntraRotation(data.CredentialID.ValueString(), createReq)
-	if err != nil {
-		resp.Diagnostics.AddError("Client Error",
-			fmt.Sprintf("Unable to configure Entra rotation for credential %s: %s", data.CredentialID.ValueString(), err))
-		return
+	current, err := currentEntraCredentialID(r.client, data.CredentialID.ValueString(), "", "")
+	if err == nil {
+		var cfg *mazevault.EntraRotationConfigDetail
+		if cfg, err = r.client.ConfigureEntraRotation(current, createReq); err == nil {
+			planned := data.CredentialID
+			populateEntraRotationState(ctx, &data, cfg, &resp.Diagnostics)
+			data.CredentialID = planned // the configured value; a refresh stores the current credential
+			resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+			return
+		}
 	}
+	resp.Diagnostics.AddError("Client Error",
+		fmt.Sprintf("Unable to configure Entra rotation for credential %s: %s", data.CredentialID.ValueString(), err))
+}
 
-	populateEntraRotationState(ctx, &data, cfg, &resp.Diagnostics)
-	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+// currentEntraCredentialID is the current credential of id's rotation lineage (app and lineage, when known, bridge
+// cleaned-up credentials); an id the backend does not know (or one the token may not read) is returned as it is, so
+// the caller's own request decides.
+func currentEntraCredentialID(c *mazevault.Client, id, app, lineage string) (string, error) {
+	cfg, err := c.ResolveEntraRotationConfig(id, app, lineage)
+	if mazevault.IsNotFoundError(err) || mazevault.IsForbiddenError(err) {
+		return id, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if cfg.CredentialID == "" {
+		return id, nil
+	}
+	return cfg.CredentialID, nil
+}
+
+// ModifyPlan: a credential_id of the same rotation lineage addresses the same configuration and changes in place;
+// another credential replaces the resource.
+func (r *EntraRotationConfigResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	lineageReplace(ctx, req, resp, "credential_id", func(prior, planned string) (bool, error) {
+		if r.client == nil {
+			return false, nil
+		}
+		var app, lineage types.String
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("app_registration_id"), &app)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("lineage_id"), &lineage)...)
+		a, err := currentEntraCredentialID(r.client, prior, app.ValueString(), lineage.ValueString())
+		if err != nil {
+			return false, err
+		}
+		b, err := currentEntraCredentialID(r.client, planned, "", "")
+		return err == nil && a == b, err
+	})
 }
 
 func (r *EntraRotationConfigResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -238,7 +300,8 @@ func (r *EntraRotationConfigResource) Read(ctx context.Context, req resource.Rea
 		return
 	}
 
-	cfg, err := r.client.GetEntraRotationConfig(data.CredentialID.ValueString())
+	// A rotation replaced the credential: read the configuration of the current credential of the lineage.
+	cfg, err := r.client.ResolveEntraRotationConfig(data.CredentialID.ValueString(), data.AppRegistrationID.ValueString(), data.LineageID.ValueString())
 	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -269,14 +332,23 @@ func (r *EntraRotationConfigResource) Update(ctx context.Context, req resource.U
 		return
 	}
 
-	cfg, err := r.client.UpdateEntraRotationConfig(data.CredentialID.ValueString(), updateReq)
+	current, err := currentEntraCredentialID(r.client, data.CredentialID.ValueString(), data.AppRegistrationID.ValueString(), data.LineageID.ValueString())
+	var cfg *mazevault.EntraRotationConfigDetail
+	if err == nil {
+		cfg, err = r.client.UpdateEntraRotationConfig(current, updateReq)
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Client Error",
 			fmt.Sprintf("Unable to update Entra rotation config for credential %s: %s", data.CredentialID.ValueString(), err))
 		return
 	}
 
+	plannedID, plannedCredential := data.ID, data.CredentialID
 	populateEntraRotationState(ctx, &data, cfg, &resp.Diagnostics)
+	data.CredentialID = plannedCredential
+	if !plannedID.IsUnknown() && !plannedID.IsNull() {
+		data.ID = plannedID
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -289,7 +361,11 @@ func (r *EntraRotationConfigResource) Delete(ctx context.Context, req resource.D
 	}
 
 	disableReq := &mazevault.ConfigureEntraRotationRequest{RotationEnabled: false}
-	if _, err := r.client.UpdateEntraRotationConfig(data.CredentialID.ValueString(), disableReq); err != nil {
+	current, err := currentEntraCredentialID(r.client, data.CredentialID.ValueString(), data.AppRegistrationID.ValueString(), data.LineageID.ValueString())
+	if err == nil {
+		_, err = r.client.UpdateEntraRotationConfig(current, disableReq)
+	}
+	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			return
 		}
@@ -349,6 +425,8 @@ func populateEntraRotationState(ctx context.Context, data *EntraRotationConfigMo
 	data.SecretName = types.StringValue(cfg.SecretName)
 	data.StagedRotationEnabled = types.BoolValue(cfg.StagedRotationEnabled)
 	data.SoakWindowHours = types.Int64Value(int64(cfg.SoakWindowHours))
+	data.AppRegistrationID = keepIfEmpty(data.AppRegistrationID, cfg.AppRegistrationID())
+	data.LineageID = keepIfEmpty(data.LineageID, cfg.LineageID())
 
 	kvIDs, diags := types.ListValueFrom(ctx, types.StringType, cfg.KVIntegrationIDs)
 	d.Append(diags...)
@@ -368,27 +446,9 @@ func populateEntraRotationState(ctx context.Context, data *EntraRotationConfigMo
 		data.WebhookURLs = webhooks
 	}
 
-	// Restore post_rotation_actions from server for drift detection.
-	if len(cfg.PostRotationActions) > 0 {
-		actions := make([]PostRotationActionModel, 0, len(cfg.PostRotationActions))
-		for _, a := range cfg.PostRotationActions {
-			cfgMap, cfgDiags := types.MapValueFrom(ctx, types.StringType, a.Config)
-			d.Append(cfgDiags...)
-			if d.HasError() {
-				return
-			}
-			actions = append(actions, PostRotationActionModel{
-				Type:              types.StringValue(a.Type),
-				Config:            cfgMap,
-				Order:             types.Int64Value(int64(a.Order)),
-				OnFailure:         types.StringValue(a.OnFailure),
-				GatewayID:         types.StringValue(a.GatewayID),
-				TargetEnvironment: types.StringValue(a.TargetEnvironment),
-			})
-		}
-		data.PostRotationActions = actions
-	} else if data.PostRotationActions == nil {
-		data.PostRotationActions = []PostRotationActionModel{}
+	data.PostRotationActions = readPostActions(ctx, data.PostRotationActions, cfg.PostRotationActions, d)
+	if d.HasError() {
+		return
 	}
 
 	if cfg.LastRotatedAt != nil {

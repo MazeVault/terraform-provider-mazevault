@@ -1,6 +1,10 @@
 package mazevault
 
-import "net/http"
+import (
+	"errors"
+	"net/http"
+	"net/url"
+)
 
 // ListAuditLogs retrieves audit log entries with optional pagination
 func (c *Client) ListAuditLogs(limit, offset int) (*ListAuditLogsResponse, error) {
@@ -16,7 +20,7 @@ func (c *Client) ListAuditLogs(limit, offset int) (*ListAuditLogsResponse, error
 	if err := c.Do(r, &logs); err != nil {
 		return nil, err
 	}
-	return &ListAuditLogsResponse{Logs: logs, Total: len(logs)}, nil
+	return &ListAuditLogsResponse{Logs: logs}, nil
 }
 
 // ListProjectAuditLogs retrieves audit log entries for a specific project
@@ -33,7 +37,7 @@ func (c *Client) ListProjectAuditLogs(projectID string, limit, offset int) (*Lis
 	if err := c.Do(r, &logs); err != nil {
 		return nil, err
 	}
-	return &ListAuditLogsResponse{Logs: logs, Total: len(logs)}, nil
+	return &ListAuditLogsResponse{Logs: logs}, nil
 }
 
 // ListRotationExecutions retrieves rotation execution history
@@ -51,7 +55,7 @@ func (c *Client) ListRotationExecutions() ([]RotationExecution, error) {
 
 // GetRenewalQueue retrieves the certificate renewal queue for an organization
 func (c *Client) GetRenewalQueue(organizationID string) ([]RenewalQueueItem, error) {
-	r, err := c.newRequest(http.MethodGet, "/api/v1/renewal-queue/?organization_id="+organizationID, nil)
+	r, err := c.newRequest(http.MethodGet, "/api/v1/renewal-queue/?organization_id="+url.QueryEscape(organizationID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -63,7 +67,11 @@ func (c *Client) GetRenewalQueue(organizationID string) ([]RenewalQueueItem, err
 }
 
 // CreateSharedSecret creates a one-time secret share link
+// The backend shares the value it is given, so the caller must pass Value (SecretID alone is rejected before any request).
 func (c *Client) CreateSharedSecret(req *CreateSharedSecretRequest) (*CreateSharedSecretResponse, error) {
+	if req.Value == "" {
+		return nil, errors.New("CreateSharedSecret: Value is required (the backend does not share a stored secret by id; read the secret and pass its value)")
+	}
 	r, err := c.newRequest(http.MethodPost, "/api/v1/share/", req)
 	if err != nil {
 		return nil, err
@@ -86,6 +94,16 @@ func (c *Client) GetSharedSecretMetadata(id string) (*SharedSecret, error) {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// DeleteSharedSecret revokes a share link. The backend answers 404 for an unknown, expired or foreign share
+// (an *APIError, see IsNotFoundError).
+func (c *Client) DeleteSharedSecret(id string) error {
+	r, err := c.newRequest(http.MethodDelete, "/api/v1/share/"+id, nil)
+	if err != nil {
+		return err
+	}
+	return c.Do(r, nil)
 }
 
 // itoa converts int to string without importing strconv

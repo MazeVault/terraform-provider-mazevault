@@ -4,13 +4,18 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &SecretLinkResource{}
+
+// secretLinkImmutable: the backend has no update route for secret links.
+var secretLinkImmutable = []planmodifier.String{stringplanmodifier.RequiresReplace()}
 
 func NewSecretLinkResource() resource.Resource { return &SecretLinkResource{} }
 
@@ -26,6 +31,7 @@ type SecretLinkModel struct {
 	SecretKey     types.String `tfsdk:"secret_key"`
 	VariableName  types.String `tfsdk:"variable_name"`
 	Environment   types.String `tfsdk:"environment"`
+	Database      types.String `tfsdk:"database"`
 }
 
 func (r *SecretLinkResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -34,17 +40,22 @@ func (r *SecretLinkResource) Metadata(_ context.Context, req resource.MetadataRe
 
 func (r *SecretLinkResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Links a secret to an integration (database/agent/devops)",
+		Description: "Links a secret to an integration (database/agent/devops). The API cannot update a link, so changing any attribute re-creates it.",
 		Attributes: map[string]schema.Attribute{
 			"id":                schema.StringAttribute{Computed: true},
-			"secret_id":         schema.StringAttribute{Required: true},
-			"integration_id":    schema.StringAttribute{Required: true},
-			"database_username": schema.StringAttribute{Optional: true},
-			"target_path":       schema.StringAttribute{Optional: true},
-			"file_format":       schema.StringAttribute{Optional: true},
-			"secret_key":        schema.StringAttribute{Optional: true},
-			"variable_name":     schema.StringAttribute{Optional: true},
-			"environment":       schema.StringAttribute{Optional: true},
+			"secret_id":         schema.StringAttribute{Required: true, PlanModifiers: secretLinkImmutable},
+			"integration_id":    schema.StringAttribute{Required: true, PlanModifiers: secretLinkImmutable},
+			"database_username": schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"target_path":       schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"file_format":       schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"secret_key":        schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"variable_name":     schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"environment":       schema.StringAttribute{Optional: true, PlanModifiers: secretLinkImmutable},
+			"database": schema.StringAttribute{
+				Optional:      true,
+				PlanModifiers: secretLinkImmutable,
+				Description:   "The database the MongoDB user database_username is defined in. Required for a link to a MongoDB integration (the API refuses the link without it); other integrations ignore it.",
+			},
 		},
 	}
 }
@@ -81,6 +92,7 @@ func (r *SecretLinkResource) Create(ctx context.Context, req resource.CreateRequ
 	set("secret_key", data.SecretKey)
 	set("variable_name", data.VariableName)
 	set("environment", data.Environment)
+	set("database", data.Database)
 	created, err := r.client.CreateSecretLink(data.SecretID.ValueString(), payload)
 	if err != nil {
 		resp.Diagnostics.AddError("Create Secret Link Error", err.Error())
@@ -97,6 +109,9 @@ func (r *SecretLinkResource) Read(ctx context.Context, req resource.ReadRequest,
 		return
 	}
 	links, err := r.client.ListSecretLinks(data.SecretID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Secret Link Error", err.Error())
 		return
@@ -111,14 +126,8 @@ func (r *SecretLinkResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.State.RemoveResource(ctx)
 }
 
-func (r *SecretLinkResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// Simplified: no update endpoint; re-create if needed
-	var data SecretLinkModel
-	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	resp.Diagnostics.AddWarning("No Update", "Updating secret links is not supported; recreate to change fields")
+func (r *SecretLinkResource) Update(_ context.Context, _ resource.UpdateRequest, _ *resource.UpdateResponse) {
+	// The backend has no update route; every attribute uses RequiresReplace, so Terraform never calls Update.
 }
 
 func (r *SecretLinkResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -127,7 +136,7 @@ func (r *SecretLinkResource) Delete(ctx context.Context, req resource.DeleteRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DeleteSecretLink(data.SecretID.ValueString(), data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteSecretLink(data.SecretID.ValueString(), data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete Secret Link Error", err.Error())
 		return
 	}

@@ -2,6 +2,8 @@
 
 Multi-environment integration routing group.
 
+Changing `project_id` plans a replacement of the group (the API cannot move a group to another project).
+
 ## Example Usage
 
 ```hcl

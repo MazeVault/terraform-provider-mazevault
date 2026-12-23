@@ -155,23 +155,37 @@ type ConsistencyStatus struct {
 	Issues       []string `json:"issues"`
 }
 
-// GetConsistencyStatus returns the aggregated consistency status for a project by
-// listing all consistency groups and deriving a status from the response.
+// GetConsistencyStatus aggregates the project's consistency groups as the backend returns them: Status is the worst
+// group status (healthy < warning < error) from the groups' last checks, Issues lists their unresolved warnings and
+// MissingCount counts those that report a missing secret.
 func (c *Client) GetConsistencyStatus(projectID string) (*ConsistencyStatus, error) {
 	httpReq, err := c.newRequest(http.MethodGet, fmt.Sprintf("/api/v1/projects/%s/consistency/status", projectID), nil)
 	if err != nil {
 		return nil, err
 	}
-	var groups []ConsistencyGroup
+	var groups []struct {
+		Name     string `json:"name"`
+		Status   string `json:"status"`
+		Warnings []struct {
+			SecretKey   string `json:"secret_key"`
+			Environment string `json:"environment"`
+			Issue       string `json:"issue"`
+		} `json:"warnings"`
+	}
 	if err := c.Do(httpReq, &groups); err != nil {
 		return nil, err
 	}
+	rank := map[string]int{"healthy": 0, "warning": 1, "error": 2}
 	status := &ConsistencyStatus{Status: "healthy", Issues: []string{}}
-	status.MissingCount = len(groups)
-	if len(groups) > 0 {
-		status.Status = "warning"
-		for _, g := range groups {
-			status.Issues = append(status.Issues, fmt.Sprintf("consistency group %q has %d secret keys across %d environments", g.Name, len(g.SecretKeys), len(g.Environments)))
+	for _, g := range groups {
+		if rank[g.Status] > rank[status.Status] {
+			status.Status = g.Status
+		}
+		for _, w := range g.Warnings {
+			if w.Issue == "secret_missing" {
+				status.MissingCount++
+			}
+			status.Issues = append(status.Issues, fmt.Sprintf("%s: %s in %s: %s", g.Name, w.SecretKey, w.Environment, w.Issue))
 		}
 	}
 	return status, nil

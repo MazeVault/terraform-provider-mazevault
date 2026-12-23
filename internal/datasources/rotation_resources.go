@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &RotationResourcesDataSource{}
@@ -54,7 +54,7 @@ func (d *RotationResourcesDataSource) Schema(_ context.Context, _ datasource.Sch
 		Attributes: map[string]schema.Attribute{
 			"kind": schema.StringAttribute{
 				Optional:    true,
-				Description: "Filter by resource kind.  Supported values: `secret`, `certificate`, `entra_credential`, `ssh_key`.",
+				Description: "Filter by resource kind.  Supported values: `secret`, `certificate`, `entra_credential`.",
 			},
 			"environment_scope": schema.StringAttribute{
 				Optional:    true,

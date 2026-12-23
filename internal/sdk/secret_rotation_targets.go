@@ -134,7 +134,8 @@ func (c *Client) DeleteSecretRotationTarget(secretID, targetID string) error {
 	return c.Do(req, nil)
 }
 
-// SyncSecretRotationTarget queues an immediate manual sync for a deployment target.
+// SyncSecretRotationTarget delivers the secret's current value to a deployment target synchronously and
+// returns the target with the result (LastDeliveryStatus "success", or "failed" with LastDeliveryError).
 func (c *Client) SyncSecretRotationTarget(secretID, targetID string) (*SecretRotationTarget, error) {
 	req, err := c.newRequest(http.MethodPost,
 		fmt.Sprintf("/api/v1/secrets/%s/rotation/targets/%s/sync", secretID, targetID), nil)

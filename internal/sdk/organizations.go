@@ -7,7 +7,7 @@ import (
 
 // ListOrganizations retrieves all organizations
 func (c *Client) ListOrganizations() ([]Organization, error) {
-	req, err := c.newRequest(http.MethodGet, "/api/v1/organizations", nil)
+	req, err := c.newRequest(http.MethodGet, "/api/v1/organizations/", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) CreateOrganization(name string) (*Organization, error) {
 		Name: name,
 	}
 
-	req, err := c.newRequest(http.MethodPost, "/api/v1/organizations", reqBody)
+	req, err := c.newRequest(http.MethodPost, "/api/v1/organizations/", reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -75,13 +75,8 @@ func (c *Client) UpdateOrganization(id, name string) (*Organization, error) {
 	return &resp, nil
 }
 
-// DeleteOrganization deletes an organization
+// DeleteOrganization always returns ErrNotSupported: the server has no route to delete an organization, so no
+// request is sent.
 func (c *Client) DeleteOrganization(id string) error {
-	path := fmt.Sprintf("/api/v1/organizations/%s", id)
-	req, err := c.newRequest(http.MethodDelete, path, nil)
-	if err != nil {
-		return err
-	}
-
-	return c.Do(req, nil)
+	return fmt.Errorf("delete organization %s: %w", id, ErrNotSupported)
 }

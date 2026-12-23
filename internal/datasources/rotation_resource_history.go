@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &RotationResourceHistoryDataSource{}
@@ -25,6 +25,7 @@ type RotationResourceHistoryDataSource struct{ client *mazevault.Client }
 type RotationResourceHistoryModel struct {
 	Kind       types.String                  `tfsdk:"kind"`
 	ResourceID types.String                  `tfsdk:"resource_id"`
+	Limit      types.Int64                   `tfsdk:"limit"`
 	Executions []RotationResourceHistoryItem `tfsdk:"executions"`
 }
 
@@ -49,11 +50,15 @@ func (d *RotationResourceHistoryDataSource) Schema(_ context.Context, _ datasour
 		Attributes: map[string]schema.Attribute{
 			"kind": schema.StringAttribute{
 				Required:    true,
-				Description: "Resource kind.  Supported values: `secret`, `certificate`, `entra_credential`, `ssh_key`.",
+				Description: "Resource kind.  Supported values: `secret`, `certificate`, `entra_credential`.",
 			},
 			"resource_id": schema.StringAttribute{
 				Required:    true,
 				Description: "UUID of the resource whose rotation history should be retrieved.",
+			},
+			"limit": schema.Int64Attribute{
+				Optional:    true,
+				Description: "Maximum number of most recent executions to return. Unset uses the backend default (20).",
 			},
 			"executions": schema.ListNestedAttribute{
 				Computed:    true,
@@ -93,7 +98,7 @@ func (d *RotationResourceHistoryDataSource) Read(ctx context.Context, req dataso
 		return
 	}
 
-	result, err := d.client.GetRotationResourceHistory(data.Kind.ValueString(), data.ResourceID.ValueString())
+	result, err := d.client.GetRotationResourceHistoryWithLimit(data.Kind.ValueString(), data.ResourceID.ValueString(), int(data.Limit.ValueInt64()))
 	if err != nil {
 		resp.Diagnostics.AddError("Read Rotation Resource History Error",
 			fmt.Sprintf("Unable to fetch rotation history for %s/%s: %s",

@@ -21,8 +21,10 @@ type ManagedToken struct {
 	Status               string    `json:"status"`
 	IsExpired            bool      `json:"is_expired"`
 	DaysUntilExpiry      int       `json:"days_until_expiry"`
-	CreatedAt            time.Time `json:"created_at"`
-	UpdatedAt            time.Time `json:"updated_at"`
+	// Metadata is the token's free-form metadata (provider-specific details).
+	Metadata  map[string]interface{} `json:"metadata,omitempty"`
+	CreatedAt time.Time              `json:"created_at"`
+	UpdatedAt time.Time              `json:"updated_at"`
 }
 
 // CreateManagedTokenRequest is the request body for creating a managed token.
@@ -46,24 +48,10 @@ type UpdateManagedTokenRequest struct {
 	Status       *string `json:"status,omitempty"`
 }
 
-// ListManagedTokens lists managed tokens for the organization.
+// ListManagedTokens lists managed tokens for the organization, reading every page of the backend's paginated
+// response.
 func (c *Client) ListManagedTokens() ([]ManagedToken, error) {
-	r, err := c.newRequest(http.MethodGet, "/api/v1/tokens", nil)
-	if err != nil {
-		return nil, err
-	}
-	// The tokens endpoint returns a paginated envelope.
-	var resp struct {
-		Data  []ManagedToken `json:"data"`
-		Items []ManagedToken `json:"items"`
-	}
-	if err := c.Do(r, &resp); err != nil {
-		return nil, err
-	}
-	if len(resp.Data) > 0 {
-		return resp.Data, nil
-	}
-	return resp.Items, nil
+	return listAllPages[ManagedToken](c, "/api/v1/tokens")
 }
 
 // CreateManagedToken creates a new managed token.

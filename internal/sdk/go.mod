@@ -1,3 +1,3 @@
-module github.com/MazeVault/maze-core/sdks/go
+module mazevault.com/sdks/go
 
 go 1.26.4

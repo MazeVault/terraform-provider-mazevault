@@ -68,12 +68,13 @@ resource "mazevault_entra_rotation_config" "payments" {
   - `display_name` - (Required) Display name used until the first synchronisation refreshes it.
   - `tenant_id` - (Optional) Tenant ID; defaults to the integration tenant.
   - `binding_kind` - (Optional) `app_registration` (default) or `service_principal`.
-- `sync_after_apply` - (Optional) Synchronise applications and credentials from Microsoft Graph after create/update. Defaults to `true`.
+- `sync_after_apply` - (Optional) Synchronise applications and credentials from Microsoft Graph after the scope is created or changed. Defaults to `true`. Changing only this flag or a `display_name` does not re-send the scope: the backend replaces every binding on a scope write and resets their sync status to `pending`, so the provider writes the scope only when `scope_mode` or the set of selected applications changes.
 
 ## Attribute Reference
 
 - `id` - Equals `integration_id`.
 - `project_id` - Project that owns the integration.
+- `synced` - `true` once a Microsoft Graph synchronisation succeeded after the last scope change. When the synchronisation fails the scope is still saved and tracked in state with `synced = false`; the next `terraform apply` retries only the synchronisation (planned as `synced = false -> (known after apply)`) while `sync_after_apply` is `true`.
 
 ## Import
 

@@ -5,13 +5,15 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &SharedSecretResource{}
@@ -38,7 +40,7 @@ func (r *SharedSecretResource) Metadata(_ context.Context, req resource.Metadata
 
 func (r *SharedSecretResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Creates a one-time secret share link. The secret value is encrypted and stored temporarily; the share URL can be sent to a recipient to retrieve it once.",
+		MarkdownDescription: "Creates a one-time secret share link. The provider reads the value of the existing secret at create time and hands it to the share (it is not stored in Terraform state); secrets whose value the server cannot read (zero-knowledge, names-only, external) cannot be shared. The value is encrypted and stored temporarily; the share URL can be sent to a recipient to retrieve it once.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
@@ -62,11 +64,14 @@ func (r *SharedSecretResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"ttl_hours": schema.Int64Attribute{
 				Optional:            true,
-				MarkdownDescription: "Time-to-live in hours. After this period the share link expires.",
+				MarkdownDescription: "Time-to-live in hours. After this period the share link expires. Changing it creates a new share link; the old link stays valid until it expires or is claimed.",
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 			},
 			"max_views": schema.Int64Attribute{
 				Optional:            true,
-				MarkdownDescription: "Maximum number of times the secret can be viewed. Defaults to 1.",
+				MarkdownDescription: "Maximum number of times the secret can be viewed, at least 1. Defaults to 1. Changing it creates a new share link; the old link stays valid until it expires or is claimed.",
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.RequiresReplace()},
+				Validators:          []validator.Int64{AtLeast(1)},
 			},
 			"expires_at": schema.StringAttribute{
 				Computed:            true,
@@ -75,7 +80,8 @@ func (r *SharedSecretResource) Schema(_ context.Context, _ resource.SchemaReques
 			},
 			"share_url": schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Full URL that can be sent to the recipient to retrieve the secret.",
+				Sensitive:           true,
+				MarkdownDescription: "Full URL that can be sent to the recipient to retrieve the secret. Anyone holding it can read the secret, so it is sensitive: Terraform does not print it in plan or apply output (use `nonsensitive()` or `terraform output -raw` to read it).",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 		},
@@ -101,8 +107,19 @@ func (r *SharedSecretResource) Create(ctx context.Context, req resource.CreateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	// The backend shares the value it is given, so load it here; it is never logged nor stored in state.
+	sec, err := r.client.GetSecretByID(data.SecretID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Read Secret Error", fmt.Sprintf("Unable to read secret %s to share it: %s", data.SecretID.ValueString(), err))
+		return
+	}
+	if sec.Value == "" {
+		resp.Diagnostics.AddError("Secret Value Not Readable",
+			fmt.Sprintf("The value of secret %s cannot be read by the server (zero-knowledge, names-only or external secret), so it cannot be shared by ID.", data.SecretID.ValueString()))
+		return
+	}
 	created, err := r.client.CreateSharedSecret(&mazevault.CreateSharedSecretRequest{
-		SecretID:       data.SecretID.ValueString(),
+		Value:          sec.Value,
 		ContentType:    data.ContentType.ValueString(),
 		RecipientEmail: data.RecipientEmail.ValueString(),
 		TTLHours:       int(data.TTLHours.ValueInt64()),
@@ -125,9 +142,12 @@ func (r *SharedSecretResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 	meta, err := r.client.GetSharedSecretMetadata(data.ID.ValueString())
+	// a consumed or expired share answers 404
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
-		// Secret may have been consumed or expired
-		resp.State.RemoveResource(ctx)
+		resp.Diagnostics.AddError("Failed to read shared secret", err.Error())
 		return
 	}
 	if meta == nil {
@@ -142,11 +162,26 @@ func (r *SharedSecretResource) Update(_ context.Context, _ resource.UpdateReques
 	// Shared secrets are immutable; changes require destroy + recreate.
 }
 
-func (r *SharedSecretResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
-	// Shared secrets auto-expire; removing from state only.
+func (r *SharedSecretResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var data SharedSecretModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// 404: the share is already gone (expired, claimed or revoked)
+	if err := r.client.DeleteSharedSecret(data.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
+		resp.Diagnostics.AddError("Failed to revoke shared secret", err.Error())
+	}
 }
 
-// ImportState implements resource.ResourceWithImportState.
+// ImportState implements resource.ResourceWithImportState. The share metadata is public and does not name the shared
+// secret, so the import ID carries it: "<share_id>/<secret_id>".
 func (r *SharedSecretResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	parts := splitImportID(req.ID)
+	if parts == nil {
+		resp.Diagnostics.AddError("Import Error", "Import ID must be in the format \"<share_id>/<secret_id>\"")
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), parts[0])...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("secret_id"), parts[1])...)
 }

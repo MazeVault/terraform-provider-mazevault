@@ -57,6 +57,23 @@ func (c *Client) UpdateCAAccount(organizationID, accountID string, req *CreateCA
 	return &resp, nil
 }
 
+// SetCAAccountDefault makes the account the organization's default CA (true) or clears that (false). The
+// default CA issues the organization's system certificates, such as agent mTLS.
+func (c *Client) SetCAAccountDefault(organizationID, accountID string, isDefault bool) (*CAAccount, error) {
+	body := struct {
+		IsDefault bool `json:"is_default"`
+	}{isDefault}
+	r, err := c.newRequest(http.MethodPut, fmt.Sprintf("/api/v1/organizations/%s/ca-accounts/%s", organizationID, accountID), body)
+	if err != nil {
+		return nil, err
+	}
+	var resp CAAccount
+	if err := c.Do(r, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
 // DeleteCAAccount disconnects a CA account
 func (c *Client) DeleteCAAccount(organizationID, accountID string) error {
 	r, err := c.newRequest(http.MethodDelete, fmt.Sprintf("/api/v1/organizations/%s/ca-accounts/%s", organizationID, accountID), nil)

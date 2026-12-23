@@ -2,30 +2,33 @@ package resources
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
-	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
-	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &ConfigTemplateResource{}
-var _ resource.ResourceWithValidateConfig = &ConfigTemplateResource{}
 var _ resource.ResourceWithImportState = &ConfigTemplateResource{}
 
-// supportedConfigTemplateTypes mirrors the Configuration Management template
-// types understood by the backend (services/config). naming_convention and
-// secret_naming_policy are stored through the same endpoint but validated by
-// their dedicated services, so they are accepted here as well.
+func NewConfigTemplateResource() resource.Resource { return &ConfigTemplateResource{} }
+
+type ConfigTemplateResource struct{ client *mazevault.Client }
+
+// supportedConfigTemplateTypes mirrors the Configuration Management template types accepted by the backend;
+// naming_convention and secret_naming_policy are stored through the same endpoint but validated by their
+// dedicated services, so they are accepted here as well.
 var supportedConfigTemplateTypes = []string{
 	"naming_convention",
 	"secret_pattern",
@@ -36,9 +39,14 @@ var supportedConfigTemplateTypes = []string{
 	"parser",
 }
 
-func NewConfigTemplateResource() resource.Resource { return &ConfigTemplateResource{} }
-
-type ConfigTemplateResource struct{ client *mazevault.Client }
+func isSupportedConfigTemplateType(value string) bool {
+	for _, t := range supportedConfigTemplateTypes {
+		if t == value {
+			return true
+		}
+	}
+	return false
+}
 
 type ConfigTemplateModel struct {
 	ID             types.String `tfsdk:"id"`
@@ -52,30 +60,17 @@ type ConfigTemplateModel struct {
 	Priority       types.Int64  `tfsdk:"priority"`
 }
 
-func isSupportedConfigTemplateType(value string) bool {
-	for _, t := range supportedConfigTemplateTypes {
-		if t == value {
-			return true
-		}
-	}
-	return false
-}
-
 func (r *ConfigTemplateResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
 	resp.TypeName = req.ProviderTypeName + "_config_template"
 }
 
 func (r *ConfigTemplateResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Manages an organization-level **Configuration Management template**: a typed policy document " +
-			"such as a naming convention, secret pattern, secret naming policy, discovery policy, exclusion rule, " +
-			"or resource visibility policy. The document is validated by the backend for the selected `template_type` " +
-			"before it is persisted. Requires the `config_management` license feature and the `config:write` permission; " +
-			"`resource_visibility_policy` additionally requires visibility-policy administrator rights.",
+		MarkdownDescription: "Manages an organization config-management template (the backend's `ConfigManagementTemplate`): a typed JSON definition such as a secret pattern, parser, exclusion rule, discovery policy or resource visibility policy.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:            true,
-				MarkdownDescription: "Unique identifier of the template.",
+				MarkdownDescription: "Unique identifier of the config template.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
 			"organization_id": schema.StringAttribute{
@@ -89,61 +84,37 @@ func (r *ConfigTemplateResource) Schema(_ context.Context, _ resource.SchemaRequ
 			},
 			"description": schema.StringAttribute{
 				Optional:            true,
-				Computed:            true,
-				Default:             stringdefault.StaticString(""),
 				MarkdownDescription: "Description of the template's purpose.",
 			},
-			"template_type": schema.StringAttribute{
-				Required: true,
-				MarkdownDescription: "Policy type. One of `" + strings.Join(supportedConfigTemplateTypes, "`, `") +
-					"`. Changing the type forces a new template.",
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
-			},
 			"definition": schema.StringAttribute{
-				Required: true,
-				MarkdownDescription: "JSON object with the type-specific policy document. Build it with `jsonencode()`. " +
-					"The backend validates the document against the schema of `template_type`; validation errors are " +
-					"reported at plan/apply time with the offending field.",
+				Required:            true,
+				MarkdownDescription: "Template definition as a JSON object, validated by the backend against `template_type`. Use `jsonencode({...})`.",
+				Validators:          []validator.String{JSONObjectString()},
+			},
+			"template_type": schema.StringAttribute{
+				Required:            true,
+				MarkdownDescription: "Template type: `naming_convention`, `secret_pattern`, `secret_naming_policy`, `parser`, `exclusion_rule`, `discovery_policy` or `resource_visibility_policy`.",
+				Validators:          []validator.String{OneOfString(supportedConfigTemplateTypes...)},
 			},
 			"is_active": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(true),
-				MarkdownDescription: "Whether the template is active. Inactive templates are ignored by enforcement.",
+				MarkdownDescription: "Whether the template is active. Defaults to the backend value (`true`) when omitted.",
+				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"is_default": schema.BoolAttribute{
 				Optional:            true,
 				Computed:            true,
-				Default:             booldefault.StaticBool(false),
-				MarkdownDescription: "Marks the template as the organization default for its type.",
+				MarkdownDescription: "Whether the template is the organization default for its `template_type`. Defaults to the backend value (`false`) when omitted.",
+				PlanModifiers:       []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
 			},
 			"priority": schema.Int64Attribute{
 				Optional:            true,
 				Computed:            true,
-				Default:             int64default.StaticInt64(100),
-				MarkdownDescription: "Evaluation priority (lower runs first). Defaults to `100`.",
+				MarkdownDescription: "Evaluation priority; lower numbers win. Defaults to the backend value (`100`) when omitted. A zero value is skipped by the backend on create (its default applies instead).",
+				PlanModifiers:       []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
 			},
 		},
-	}
-}
-
-func (r *ConfigTemplateResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	var data ConfigTemplateModel
-	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	if !data.TemplateType.IsNull() && !data.TemplateType.IsUnknown() {
-		if !isSupportedConfigTemplateType(data.TemplateType.ValueString()) {
-			resp.Diagnostics.AddAttributeError(path.Root("template_type"), "Unsupported template_type",
-				fmt.Sprintf("%q is not a Configuration Management template type; expected one of: %s",
-					data.TemplateType.ValueString(), strings.Join(supportedConfigTemplateTypes, ", ")))
-		}
-	}
-	if !data.Definition.IsNull() && !data.Definition.IsUnknown() {
-		if _, err := parseJSONObject("definition", data.Definition.ValueString()); err != nil {
-			resp.Diagnostics.AddAttributeError(path.Root("definition"), "Invalid definition", err.Error())
-		}
 	}
 }
 
@@ -158,40 +129,6 @@ func (r *ConfigTemplateResource) Configure(_ context.Context, req resource.Confi
 		return
 	}
 	r.client = c
-}
-
-// buildRequest converts the plan into the backend payload after running the
-// backend validator so that definition errors surface with their field names
-// instead of a generic HTTP 400.
-func (r *ConfigTemplateResource) buildRequest(data ConfigTemplateModel) (*mazevault.CreateConfigTemplateRequest, error) {
-	definition, err := parseJSONObject("definition", data.Definition.ValueString())
-	if err != nil {
-		return nil, err
-	}
-	templateType := data.TemplateType.ValueString()
-	result, err := r.client.ValidateConfigTemplateDefinition(data.OrganizationID.ValueString(), templateType, definition)
-	if err != nil {
-		return nil, fmt.Errorf("unable to validate definition: %w", err)
-	}
-	if result != nil && !result.Valid {
-		issues := make([]string, 0, len(result.Errors))
-		for _, issue := range result.Errors {
-			issues = append(issues, fmt.Sprintf("%s: %s", issue.Field, issue.Message))
-		}
-		return nil, fmt.Errorf("definition rejected by backend validator for template_type %q: %s", templateType, strings.Join(issues, "; "))
-	}
-	isActive := data.IsActive.ValueBool()
-	isDefault := data.IsDefault.ValueBool()
-	priority := int(data.Priority.ValueInt64())
-	return &mazevault.CreateConfigTemplateRequest{
-		Name:         data.Name.ValueString(),
-		Description:  data.Description.ValueString(),
-		TemplateType: templateType,
-		Definition:   definition,
-		IsActive:     &isActive,
-		IsDefault:    &isDefault,
-		Priority:     &priority,
-	}, nil
 }
 
 func (r *ConfigTemplateResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -211,25 +148,8 @@ func (r *ConfigTemplateResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 	data.ID = types.StringValue(created.ID)
-	resp.Diagnostics.Append(r.applyToModel(&data, created)...)
+	r.applyComputed(&data, created)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
-}
-
-func (r *ConfigTemplateResource) applyToModel(data *ConfigTemplateModel, tmpl *mazevault.ConfigTemplate) diag.Diagnostics {
-	var diags diag.Diagnostics
-	data.Name = types.StringValue(tmpl.Name)
-	data.Description = types.StringValue(tmpl.Description)
-	data.TemplateType = types.StringValue(tmpl.TemplateType)
-	data.IsActive = types.BoolValue(tmpl.IsActive)
-	data.IsDefault = types.BoolValue(tmpl.IsDefault)
-	data.Priority = types.Int64Value(int64(tmpl.Priority))
-	definition, err := reconcileJSONState(data.Definition.ValueString(), tmpl.Definition)
-	if err != nil {
-		diags.AddError("Invalid definition from backend", err.Error())
-		return diags
-	}
-	data.Definition = types.StringValue(definition)
-	return diags
 }
 
 func (r *ConfigTemplateResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -239,6 +159,9 @@ func (r *ConfigTemplateResource) Read(ctx context.Context, req resource.ReadRequ
 		return
 	}
 	tmpl, err := r.client.GetConfigTemplate(data.OrganizationID.ValueString(), data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Config Template Error", fmt.Sprintf("Unable to read config template: %s", err))
 		return
@@ -247,7 +170,11 @@ func (r *ConfigTemplateResource) Read(ctx context.Context, req resource.ReadRequ
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	resp.Diagnostics.Append(r.applyToModel(&data, tmpl)...)
+	data.Name = types.StringValue(tmpl.Name)
+	data.Description = readString(data.Description, tmpl.Description)
+	data.Definition = types.StringValue(configContent(tmpl.Definition, data.Definition.ValueString()))
+	data.TemplateType = types.StringValue(tmpl.TemplateType)
+	r.applyComputed(&data, tmpl)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -269,7 +196,7 @@ func (r *ConfigTemplateResource) Update(ctx context.Context, req resource.Update
 		return
 	}
 	plan.ID = state.ID
-	resp.Diagnostics.Append(r.applyToModel(&plan, updated)...)
+	r.applyComputed(&plan, updated)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -279,7 +206,7 @@ func (r *ConfigTemplateResource) Delete(ctx context.Context, req resource.Delete
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DeleteConfigTemplate(data.OrganizationID.ValueString(), data.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
+	if err := ignoreNotFound(r.client.DeleteConfigTemplate(data.OrganizationID.ValueString(), data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete Config Template Error", fmt.Sprintf("Unable to delete config template: %s", err))
 	}
 }
@@ -295,4 +222,81 @@ func (r *ConfigTemplateResource) ImportState(ctx context.Context, req resource.I
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("organization_id"), parts[0])...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), parts[1])...)
+}
+
+// buildRequest validates the definition against the backend definition validator and maps the model to the backend
+// payload. is_active, is_default and priority are sent as pointers only when the plan sets them, so an unset
+// attribute keeps the backend defaults (is_active=true, priority=100) instead of being forced to a zero value.
+func (r *ConfigTemplateResource) buildRequest(data ConfigTemplateModel) (*mazevault.CreateConfigTemplateRequest, error) {
+	templateType := data.TemplateType.ValueString()
+	definition, err := parseJSONObject("definition", data.Definition.ValueString())
+	if err != nil {
+		return nil, err
+	}
+	result, err := r.client.ValidateConfigTemplateDefinition(data.OrganizationID.ValueString(), templateType, definition)
+	if err != nil {
+		return nil, fmt.Errorf("unable to validate definition: %w", err)
+	}
+	if result != nil && !result.Valid {
+		issues := make([]string, 0, len(result.Errors))
+		for _, issue := range result.Errors {
+			issues = append(issues, fmt.Sprintf("%s: %s", issue.Field, issue.Message))
+		}
+		return nil, fmt.Errorf("definition rejected by backend validator for template_type %q: %s", templateType, strings.Join(issues, "; "))
+	}
+	payload := &mazevault.CreateConfigTemplateRequest{
+		Name:         data.Name.ValueString(),
+		Description:  data.Description.ValueString(),
+		TemplateType: templateType,
+		Definition:   definition,
+	}
+	if !data.IsActive.IsNull() && !data.IsActive.IsUnknown() {
+		v := data.IsActive.ValueBool()
+		payload.IsActive = &v
+	}
+	if !data.IsDefault.IsNull() && !data.IsDefault.IsUnknown() {
+		v := data.IsDefault.ValueBool()
+		payload.IsDefault = &v
+	}
+	if !data.Priority.IsNull() && !data.Priority.IsUnknown() {
+		v := int(data.Priority.ValueInt64())
+		payload.Priority = &v
+	}
+	return payload, nil
+}
+
+// applyComputed reflects the backend-owned fields of a config template into the model.
+func (r *ConfigTemplateResource) applyComputed(data *ConfigTemplateModel, tmpl *mazevault.ConfigTemplate) {
+	data.IsActive = types.BoolValue(tmpl.IsActive)
+	data.IsDefault = types.BoolValue(tmpl.IsDefault)
+	data.Priority = types.Int64Value(int64(tmpl.Priority))
+}
+
+// configDefinition turns the definition attribute into the backend's definition: a JSON object is sent as an object,
+// anything else as the raw string (the backend rejects a non-object definition with a 400).
+func configDefinition(content string) interface{} {
+	var obj map[string]interface{}
+	if json.Unmarshal([]byte(content), &obj) == nil && obj != nil {
+		return obj
+	}
+	return content
+}
+
+// configContent renders the backend's definition as the definition attribute, keeping the configured text when it
+// encodes the same object (so key order and whitespace do not cause a diff).
+func configContent(def interface{}, current string) string {
+	if s, ok := def.(string); ok {
+		return s
+	}
+	if def == nil {
+		return ""
+	}
+	if reflect.DeepEqual(configDefinition(current), def) {
+		return current
+	}
+	b, err := json.Marshal(def)
+	if err != nil {
+		return current
+	}
+	return string(b)
 }

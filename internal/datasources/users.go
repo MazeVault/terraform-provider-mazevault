@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &UsersDataSource{}
@@ -26,6 +26,8 @@ type UserItem struct {
 	FullName types.String `tfsdk:"full_name"`
 	Role     types.String `tfsdk:"role"`
 	Status   types.String `tfsdk:"status"`
+	// OrganizationIDs: the organizations the user belongs to; empty for an instance user.
+	OrganizationIDs []types.String `tfsdk:"organization_ids"`
 }
 
 func (d *UsersDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -34,7 +36,7 @@ func (d *UsersDataSource) Metadata(_ context.Context, req datasource.MetadataReq
 
 func (d *UsersDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		MarkdownDescription: "Lists all users in the MazeVault organization.",
+		MarkdownDescription: "Lists the users the provider token may see: every user with a global `role:read`, otherwise the members of the organizations where the token holds `role:read` (a project grant: the members of the project's organization).",
 		Attributes: map[string]schema.Attribute{
 			"users": schema.ListNestedAttribute{
 				Computed: true,
@@ -45,6 +47,11 @@ func (d *UsersDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, 
 						"full_name": schema.StringAttribute{Computed: true},
 						"role":      schema.StringAttribute{Computed: true},
 						"status":    schema.StringAttribute{Computed: true},
+						"organization_ids": schema.ListAttribute{
+							Computed:            true,
+							ElementType:         types.StringType,
+							MarkdownDescription: "Organizations the user belongs to; empty for an instance user (global administrators).",
+						},
 					},
 				},
 			},
@@ -78,12 +85,17 @@ func (d *UsersDataSource) Read(ctx context.Context, req datasource.ReadRequest, 
 	}
 	items := make([]UserItem, 0, len(users))
 	for _, u := range users {
+		orgs := make([]types.String, 0, len(u.OrganizationIDs))
+		for _, id := range u.OrganizationIDs {
+			orgs = append(orgs, types.StringValue(id))
+		}
 		items = append(items, UserItem{
-			ID:       types.StringValue(u.ID),
-			Email:    types.StringValue(u.Email),
-			FullName: types.StringValue(u.FullName),
-			Role:     types.StringValue(u.Role),
-			Status:   types.StringValue(u.Status),
+			OrganizationIDs: orgs,
+			ID:              types.StringValue(u.ID),
+			Email:           types.StringValue(u.Email),
+			FullName:        types.StringValue(u.FullName),
+			Role:            types.StringValue(u.Role),
+			Status:          types.StringValue(u.Status), //nolint:staticcheck // SA1019: kept while the schema still has status
 		})
 	}
 	data.Users = items

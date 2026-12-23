@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -14,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &RenewalPolicyResource{}
@@ -143,6 +143,9 @@ func (r *RenewalPolicyResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 	policy, err := r.client.GetRenewalPolicy(data.OrganizationID.ValueString(), data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -200,7 +203,6 @@ func (r *RenewalPolicyResource) Delete(ctx context.Context, req resource.DeleteR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// An object that is already gone needs no deletion.
 	if err := r.client.DeleteRenewalPolicy(data.OrganizationID.ValueString(), data.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
 		resp.Diagnostics.AddError("Delete Renewal Policy Error", fmt.Sprintf("Unable to delete renewal policy: %s", err))
 	}

@@ -11,7 +11,10 @@ instead.
 
 ```hcl
 data "mazevault_secret" "example" {
-  # Refer to the Terraform Registry for required arguments.
+  # Look up by `id`, or by `project_id` + `key` + `environment` (a key names one secret per environment).
+  project_id  = mazevault_project.app.id
+  key         = "DB_PASSWORD"
+  environment = "prod"
 }
 ```
 

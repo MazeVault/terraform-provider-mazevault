@@ -19,12 +19,10 @@ type Client struct {
 
 // Config holds the configuration for the API client
 type Config struct {
-	BaseURL      string
-	Token        string
-	ClientID     string
-	ClientSecret string
-	Timeout      time.Duration
-	SkipTLS      bool
+	BaseURL string
+	Token   string
+	Timeout time.Duration
+	SkipTLS bool
 }
 
 // NewClient creates a new API client
@@ -43,47 +41,9 @@ func NewClient(cfg *Config) (*Client, error) {
 	// If token is provided directly, use it
 	if cfg.Token != "" {
 		client.SetAuthToken(cfg.Token)
-	} else if cfg.ClientID != "" && cfg.ClientSecret != "" {
-		// If client credentials are provided, authenticate to get a token
-		// This is a simplified implementation - in a real scenario we'd handle token expiration/refresh
-		token, err := c.authenticate(cfg.ClientID, cfg.ClientSecret)
-		if err != nil {
-			return nil, fmt.Errorf("authentication failed: %w", err)
-		}
-		c.Token = token
-		client.SetAuthToken(token)
 	}
 
 	return c, nil
-}
-
-// authenticate performs the login request using client credentials
-func (c *Client) authenticate(clientID, clientSecret string) (string, error) {
-	var result struct {
-		AccessToken string `json:"access_token"`
-	}
-
-	// Assuming there's an endpoint for service account login or similar
-	// For now, we'll use the standard login endpoint but this might need adjustment
-	// based on the actual backend implementation for service accounts
-	resp, err := c.Resty.R().
-		SetBody(map[string]string{
-			"client_id":     clientID,
-			"client_secret": clientSecret,
-			"grant_type":    "client_credentials",
-		}).
-		SetResult(&result).
-		Post("/api/v1/auth/token")
-
-	if err != nil {
-		return "", err
-	}
-
-	if resp.IsError() {
-		return "", fmt.Errorf("status: %s, body: %s", resp.Status(), resp.String())
-	}
-
-	return result.AccessToken, nil
 }
 
 // Organization represents a MazeVault organization
@@ -395,7 +355,7 @@ func (c *Client) CreateCertificate(ctx context.Context, req *CreateCertificateRe
 		TemplateID:    req.TemplateID,
 		CSRPEM:        req.CSRPEM,
 		RequestedCN:   req.CommonName,
-		CSRSourceMode: "uploaded",
+		CSRSourceMode: "uploaded_csr",
 	}
 	var cert Certificate
 	resp, err := c.Resty.R().
@@ -484,7 +444,7 @@ func (c *Client) ListProjectCSRs(ctx context.Context, projectID string) ([]Certi
 	resp, err := c.Resty.R().
 		SetContext(ctx).
 		SetResult(&csrs).
-		Get(fmt.Sprintf("/api/v1/projects/%s/certificate-requests", projectID))
+		Get(fmt.Sprintf("/api/v1/projects/%s/csr", projectID))
 
 	if err != nil {
 		return nil, err

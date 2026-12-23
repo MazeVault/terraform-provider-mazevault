@@ -42,7 +42,7 @@ func (c *Client) GetConfigTemplate(organizationID, templateID string) (*ConfigTe
 			return &all[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("config template", templateID)
 }
 
 // UpdateConfigTemplate updates an existing config template

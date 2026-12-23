@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &RotationWorkflowResource{}
@@ -44,6 +46,64 @@ type PostRotationActionModel struct {
 	TargetEnvironment types.String `tfsdk:"target_environment"`
 }
 
+// readPostActions rebuilds the post-rotation actions from the response, an empty answer included, so actions removed
+// on the backend leave the state. Unset optional fields stay null (readString); each action is compared with the first
+// unused prior action of the same type and order, so a reordered answer does not mix them up. on_failure the backend
+// fills with "continue" stays unset.
+func readPostActions(ctx context.Context, prior []PostRotationActionModel, remote []mazevault.PostRotationActionWF, d *diag.Diagnostics) []PostRotationActionModel {
+	used := make([]bool, len(prior))
+	actions := make([]PostRotationActionModel, 0, len(remote))
+	for _, a := range remote {
+		var p PostRotationActionModel
+		for j, q := range prior {
+			if !used[j] && q.Type.ValueString() == a.Type && q.Order.ValueInt64() == int64(a.Order) {
+				used[j], p = true, q
+				break
+			}
+		}
+		cfgMap, diags := types.MapValueFrom(ctx, types.StringType, unmaskedConfig(ctx, p.Config, a.Config))
+		d.Append(diags...)
+		order := types.Int64Value(int64(a.Order))
+		if a.Order == 0 && p.Order.IsNull() {
+			order = types.Int64Null()
+		}
+		onFailure := readDefaulted(p.OnFailure, a.OnFailure, "continue")
+		if a.OnFailure == "continue" && p.OnFailure.IsNull() {
+			onFailure = p.OnFailure
+		}
+		actions = append(actions, PostRotationActionModel{
+			Type:              types.StringValue(a.Type),
+			Config:            cfgMap,
+			Order:             order,
+			OnFailure:         onFailure,
+			GatewayID:         readString(p.GatewayID, a.GatewayID),
+			TargetEnvironment: readString(p.TargetEnvironment, a.TargetEnvironment),
+		})
+	}
+	return actions
+}
+
+// maskedCredential is what the backend returns instead of a stored webhook, API notification or Spring Actuator
+// credential (auth_token, basic_auth_password, secret); sent back unchanged it keeps the stored value.
+const maskedCredential = "********"
+
+// unmaskedConfig returns remote with each masked credential replaced by the prior state's value, so a refresh
+// plans no change for a credential the backend no longer returns.
+func unmaskedConfig(ctx context.Context, prior types.Map, remote map[string]string) map[string]string {
+	priorConfig := map[string]string{}
+	if !prior.IsNull() && !prior.IsUnknown() {
+		_ = prior.ElementsAs(ctx, &priorConfig, false) // a string map always converts
+	}
+	config := make(map[string]string, len(remote))
+	for key, value := range remote {
+		if previous, ok := priorConfig[key]; ok && value == maskedCredential {
+			value = previous
+		}
+		config[key] = value
+	}
+	return config
+}
+
 func NewRotationWorkflowResource() resource.Resource {
 	return &RotationWorkflowResource{}
 }
@@ -71,7 +131,8 @@ func (r *RotationWorkflowResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"ttl_hours": schema.Int64Attribute{
 				Required:    true,
-				Description: "Time-to-live in hours for the secret.",
+				Description: "Rotation interval in hours. The backend stores whole days, so it must be a positive multiple of 24.",
+				Validators:  []validator.Int64{WholeDaysInHours()},
 			},
 			"rotation_strategy": schema.StringAttribute{
 				Optional:    true,
@@ -83,7 +144,7 @@ func (r *RotationWorkflowResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"resource_kind": schema.StringAttribute{
 				Optional:    true,
-				Description: "Kind of rotation resource: 'secret', 'certificate', 'entra', 'ssh_key_pair', 'keytab', 'system_key'. Defaults to 'secret'.",
+				Description: "Kind of rotation resource: 'secret', 'certificate', 'entra', 'keytab', 'system_key'. Defaults to 'secret'.",
 			},
 			"linked_integrations": schema.ListAttribute{
 				Optional:    true,
@@ -98,7 +159,7 @@ func (r *RotationWorkflowResource) Schema(_ context.Context, _ resource.SchemaRe
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{
 							Required:    true,
-							Description: "Type of action. Supported values: spring_actuator_refresh, webhook, agent_command, shell_script, azure_keyvault, kubernetes_secret, iis_recycle.",
+							Description: "Type of action. Supported values: spring_actuator_refresh, webhook, agent_command, shell_script (runs only on a gateway: set gateway_id), azure_keyvault, kubernetes_secret, iis_recycle.",
 						},
 						"config": schema.MapAttribute{
 							Optional:    true,
@@ -111,7 +172,8 @@ func (r *RotationWorkflowResource) Schema(_ context.Context, _ resource.SchemaRe
 						},
 						"on_failure": schema.StringAttribute{
 							Optional:    true,
-							Description: "Behavior on failure (continue, rollback, notify).",
+							Description: postActionOnFailureDescription,
+							Validators:  []validator.String{OneOfString(postActionOnFailureValues...)},
 						},
 						"gateway_id": schema.StringAttribute{
 							Optional:    true,
@@ -162,6 +224,7 @@ func (r *RotationWorkflowResource) Create(ctx context.Context, req resource.Crea
 		SecretID:             data.SecretID.ValueString(),
 		Enabled:              true,
 		RotationIntervalDays: int(data.TTLHours.ValueInt64() / 24),
+		Environment:          data.Environment.ValueString(),
 		RotationStrategy:     data.RotationStrategy.ValueString(),
 		TargetEnvironment:    data.TargetEnvironment.ValueString(),
 		ResourceKind:         data.ResourceKind.ValueString(),
@@ -216,10 +279,15 @@ func (r *RotationWorkflowResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	data.SecretID = types.StringValue(wf.SecretID)
-	data.Environment = types.StringValue(wf.Environment)
-	data.RotationStrategy = types.StringValue(wf.RotationStrategy)
-	data.TargetEnvironment = types.StringValue(wf.TargetEnvironment)
-	data.ResourceKind = types.StringValue(wf.ResourceKind)
+	// The backend returns the environment as the rotation resource's scope and the interval in whole days.
+	if wf.Resource.EnvironmentScope != "" {
+		data.Environment = types.StringValue(wf.Resource.EnvironmentScope)
+	}
+	if wf.RotationIntervalDays > 0 {
+		data.TTLHours = types.Int64Value(int64(wf.RotationIntervalDays) * 24)
+	}
+	// rotation_strategy, target_environment and resource_kind are not stored by the backend (F-TF-091): the state
+	// keeps what was configured.
 
 	linkedList, diags := types.ListValueFrom(ctx, types.StringType, wf.LinkedIntegrations)
 	resp.Diagnostics.Append(diags...)
@@ -227,27 +295,9 @@ func (r *RotationWorkflowResource) Read(ctx context.Context, req resource.ReadRe
 		data.LinkedIntegrations = linkedList
 	}
 
-	// Restore post_rotation_actions from the server response to enable drift detection.
-	if len(wf.PostRotationActions) > 0 {
-		actions := make([]PostRotationActionModel, 0, len(wf.PostRotationActions))
-		for _, a := range wf.PostRotationActions {
-			cfgMap, cfgDiags := types.MapValueFrom(ctx, types.StringType, a.Config)
-			resp.Diagnostics.Append(cfgDiags...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			actions = append(actions, PostRotationActionModel{
-				Type:              types.StringValue(a.Type),
-				Config:            cfgMap,
-				Order:             types.Int64Value(int64(a.Order)),
-				OnFailure:         types.StringValue(a.OnFailure),
-				GatewayID:         types.StringValue(a.GatewayID),
-				TargetEnvironment: types.StringValue(a.TargetEnvironment),
-			})
-		}
-		data.PostRotationActions = actions
-	} else if data.PostRotationActions == nil {
-		data.PostRotationActions = []PostRotationActionModel{}
+	data.PostRotationActions = readPostActions(ctx, data.PostRotationActions, wf.PostRotationActions, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -270,12 +320,15 @@ func (r *RotationWorkflowResource) Update(ctx context.Context, req resource.Upda
 		SecretID:             data.SecretID.ValueString(),
 		Enabled:              true,
 		RotationIntervalDays: int(data.TTLHours.ValueInt64() / 24),
+		Environment:          data.Environment.ValueString(),
 		RotationStrategy:     data.RotationStrategy.ValueString(),
 		TargetEnvironment:    data.TargetEnvironment.ValueString(),
 		ResourceKind:         data.ResourceKind.ValueString(),
 		LinkedIntegrations:   linkedIntegrations,
 	}
 
+	// No post_rotation_actions block clears the stored actions: an empty slice goes out as [], nil would keep them (#120522).
+	updateReq.PostRotationActions = make([]mazevault.PostRotationActionWF, 0, len(data.PostRotationActions))
 	for _, action := range data.PostRotationActions {
 		cfg := make(map[string]string)
 		resp.Diagnostics.Append(action.Config.ElementsAs(ctx, &cfg, false)...)
@@ -299,7 +352,6 @@ func (r *RotationWorkflowResource) Update(ctx context.Context, req resource.Upda
 	}
 
 	data.SecretID = types.StringValue(wf.SecretID)
-	data.TargetEnvironment = types.StringValue(wf.TargetEnvironment)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -310,7 +362,7 @@ func (r *RotationWorkflowResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
-	if err := r.client.DeleteRotationWorkflow(data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteRotationWorkflow(data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to delete rotation workflow %s: %s", data.ID.ValueString(), err))
 	}
 }

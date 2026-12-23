@@ -9,10 +9,10 @@ resource "mazevault_sync_rule" "akv_pull" {
   name              = "prod-akv-pull"
   project_id        = var.project_id
   integration_id    = var.akv_integration_id
-  environment       = "production"
-  path_prefix       = "secrets/myapp/"
-  key_transform     = "app-{{environment}}-{{key}}"
-  conflict_strategy = "mazevault_wins"
+  target_environment     = "production"
+  source_path            = "secrets/myapp/"
+  key_transform_template = "app-{{key}}"
+  conflict_strategy      = "mazevault_wins"
   sync_direction    = "pull"
   sync_mode         = "incremental"
 }
@@ -21,14 +21,14 @@ resource "mazevault_sync_rule" "akv_pull" {
 ## Argument Reference
 
 - `name` - (Required) Human-readable name for the sync rule.
-- `project_id` - (Required) The project this sync rule belongs to.
+- `project_id` - (Required) The project this sync rule belongs to. Immutable (forces replacement).
 - `integration_id` - (Required) The integration (Azure KV, GitHub Actions, etc.) used for synchronization.
-- `environment` - (Optional) The MazeVault environment to synchronize secrets into (e.g. `production`, `staging`).
-- `path_prefix` - (Optional) Path prefix in the external system (e.g. `/secret/data/myapp` or `secrets/APP_`).
-- `key_transform` - (Optional) Template for transforming external key names. Use `{{key}}` as a placeholder (e.g. `app-{{environment}}-{{key}}`).
-- `conflict_strategy` - (Optional) How to resolve conflicts: `manual_resolution`, `mazevault_wins`, `external_wins`, `most_recent_wins`. Defaults to `manual_resolution`.
-- `sync_direction` - (Optional) Direction of synchronization: `pull` (external → MazeVault), `push` (MazeVault → external), `bidirectional`. Defaults to `pull`.
-- `sync_mode` - (Optional) Sync granularity: `incremental` (changes only) or `full_sync` (reconcile all). Defaults to `incremental`.
+- `target_environment` - (Optional) The MazeVault environment to synchronize secrets into (e.g. `production`, `staging`).
+- `source_path` - (Optional) Path prefix in the external system (e.g. `/secret/data/myapp` or `secrets/APP_`).
+- `key_transform_template` - (Optional) Template for transforming key names, sent as the backend's `key_transform.template`. It must contain exactly one `{{key}}` placeholder (e.g. `app-{{key}}`; `{{secret_key}}` and `{{source_key}}` are accepted as aliases). Removing the attribute clears the transform on the backend.
+- `conflict_strategy` - (Optional) How to resolve conflicts: `manual_resolution`, `mazevault_wins`, `external_wins`, `most_recent_wins`. Defaults to `manual_resolution`. Removing the argument keeps the current value.
+- `sync_direction` - (Optional) Direction of synchronization: `pull` (external → MazeVault), `push` (MazeVault → external), `bidirectional`. Defaults to `pull`. Removing the argument keeps the current value.
+- `sync_mode` - (Optional) Sync granularity: `incremental` (changes only) or `full_sync` (reconcile all). Defaults to `incremental`. Removing the argument keeps the current value.
 
 ## Attribute Reference
 

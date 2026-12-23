@@ -3,11 +3,14 @@ package mazevault
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 )
 
-// GetSecret retrieves a secret by key and project ID
-func (c *Client) GetSecret(projectID, key string) (*Secret, error) {
-	path := fmt.Sprintf("/api/v1/secrets?project_id=%s&key=%s", projectID, key)
+// GetSecret retrieves a secret by project ID, key and environment. The environment is required: the server
+// answers 400 ENVIRONMENT_REQUIRED without one.
+func (c *Client) GetSecret(projectID, key, environment string) (*Secret, error) {
+	path := "/api/v1/secrets/?project_id=" + url.QueryEscape(projectID) + "&key=" + url.QueryEscape(key) +
+		"&environment=" + url.QueryEscape(environment)
 	req, err := c.newRequest(http.MethodGet, path, nil)
 	if err != nil {
 		return nil, err
@@ -49,7 +52,7 @@ func (c *Client) CreateSecret(projectID, key, value, environment string, ttlHour
 		Rotation:    rotation,
 	}
 
-	req, err := c.newRequest(http.MethodPost, "/api/v1/secrets", reqBody)
+	req, err := c.newRequest(http.MethodPost, "/api/v1/secrets/", reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +79,7 @@ func (c *Client) CreateSecretGenerated(projectID, key, environment string, ttlHo
 		Generate:    generate,
 	}
 
-	req, err := c.newRequest(http.MethodPost, "/api/v1/secrets", reqBody)
+	req, err := c.newRequest(http.MethodPost, "/api/v1/secrets/", reqBody)
 	if err != nil {
 		return nil, err
 	}

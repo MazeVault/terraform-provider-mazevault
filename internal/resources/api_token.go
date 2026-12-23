@@ -5,12 +5,13 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -55,17 +56,20 @@ func (r *APITokenResource) Schema(_ context.Context, _ resource.SchemaRequest, r
 				},
 			},
 			"name": schema.StringAttribute{
-				Description: "Token name",
-				Required:    true,
+				Description:   "Token name. Tokens cannot be updated: changing it issues a new token and revokes the old one.",
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"scopes": schema.ListAttribute{
-				Description: "List of scopes/permissions",
-				Optional:    true,
-				ElementType: types.StringType,
+				Description:   "List of scopes/permissions. Changing it issues a new token and revokes the old one.",
+				Optional:      true,
+				ElementType:   types.StringType,
+				PlanModifiers: []planmodifier.List{listplanmodifier.RequiresReplace()},
 			},
 			"duration": schema.StringAttribute{
-				Description: "Token validity duration (e.g. 24h)",
-				Optional:    true,
+				Description:   "Token validity duration (e.g. 24h, default 24h). At most the server maximum API_TOKEN_MAX_TTL, 2160h (90 days) by default. Changing it issues a new token and revokes the old one.",
+				Optional:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"token": schema.StringAttribute{
 				Description: "The generated API token (sensitive)",
@@ -174,8 +178,7 @@ func (r *APITokenResource) Read(ctx context.Context, req resource.ReadRequest, r
 
 // Update updates the resource and sets the updated Terraform state.
 func (r *APITokenResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	// API Tokens are immutable usually. Force replacement?
-	// For now, return error or implement replacement logic
+	// Every configurable attribute uses RequiresReplace (the backend cannot update a token), so Terraform never gets here.
 	resp.Diagnostics.AddError("Update not supported", "API Tokens cannot be updated. Destroy and recreate.")
 }
 
@@ -188,7 +191,7 @@ func (r *APITokenResource) Delete(ctx context.Context, req resource.DeleteReques
 		return
 	}
 
-	err := r.client.RevokeAPIToken(state.ID.ValueString())
+	err := ignoreNotFound(r.client.RevokeAPIToken(state.ID.ValueString()))
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error revoking API token",

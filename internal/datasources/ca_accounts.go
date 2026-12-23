@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ datasource.DataSource = &CAAccountsDataSource{}
@@ -44,7 +44,7 @@ func (d *CAAccountsDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 				NestedObject: schema.NestedAttributeObject{
 					Attributes: map[string]schema.Attribute{
 						"id":            schema.StringAttribute{Computed: true},
-						"name":          schema.StringAttribute{Computed: true},
+						"name":          schema.StringAttribute{Computed: true, MarkdownDescription: "Name of the account as shown in the UI (the backend's `display_name`)."},
 						"provider_type": schema.StringAttribute{Computed: true},
 						"status":        schema.StringAttribute{Computed: true},
 						"created_at":    schema.StringAttribute{Computed: true},
@@ -82,8 +82,9 @@ func (d *CAAccountsDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	items := make([]CAAccountItem, 0, len(accounts))
 	for _, a := range accounts {
 		items = append(items, CAAccountItem{
-			ID:           types.StringValue(a.ID),
-			Name:         types.StringValue(a.Name),
+			ID: types.StringValue(a.ID),
+			// The backend returns the account name as display_name (the SDK's Name is never set).
+			Name:         types.StringValue(a.DisplayName),
 			ProviderType: types.StringValue(a.ProviderType),
 			Status:       types.StringValue(a.Status),
 			CreatedAt:    types.StringValue(a.CreatedAt.Format(time.RFC3339)),

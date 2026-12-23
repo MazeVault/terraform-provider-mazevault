@@ -3,14 +3,15 @@ package resources
 import (
 	"context"
 	"fmt"
+	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &GroupMappingResource{}
@@ -25,9 +26,10 @@ type GroupMappingResource struct {
 }
 
 type GroupMappingResourceModel struct {
-	ID        types.String `tfsdk:"id"`
-	GroupName types.String `tfsdk:"group_name"`
-	RoleID    types.String `tfsdk:"role_id"`
+	ID         types.String `tfsdk:"id"`
+	ProviderID types.String `tfsdk:"provider_id"`
+	GroupName  types.String `tfsdk:"group_name"`
+	RoleID     types.String `tfsdk:"role_id"`
 }
 
 func (r *GroupMappingResource) Metadata(ctx context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -43,13 +45,21 @@ func (r *GroupMappingResource) Schema(_ context.Context, _ resource.SchemaReques
 				MarkdownDescription: "Unique identifier of the group mapping.",
 				PlanModifiers:       []planmodifier.String{stringplanmodifier.UseStateForUnknown()},
 			},
+			"provider_id": schema.StringAttribute{
+				Required:            true,
+				MarkdownDescription: "ID of the identity provider the group belongs to (required by the backend). Changing it re-creates the mapping; setting it on a state that has none (older provider versions) does not.",
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplaceIf(providerIDChanged,
+					"Replace when provider_id changes from a known value.", "Replace when `provider_id` changes from a known value.")},
+			},
 			"group_name": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Identity provider group name (e.g. Azure AD group name or LDAP CN).",
+				MarkdownDescription: "External identifier of the identity provider group (e.g. Entra ID group object ID or LDAP CN), sent as `group_external_id` and `group_display_name`. Changing it re-creates the mapping.",
+				PlanModifiers:       []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"role_id": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "ID of the MazeVault RBAC role to assign to the group.",
+				MarkdownDescription: "ID of the MazeVault RBAC role to assign to the group. Changing it re-creates the mapping.",
+				PlanModifiers:       replaceIfIDChanged,
 			},
 		},
 	}
@@ -76,8 +86,10 @@ func (r *GroupMappingResource) Create(ctx context.Context, req resource.CreateRe
 	}
 
 	mapping, err := r.client.CreateGroupMapping(&mazevault.CreateGroupMappingRequest{
-		GroupName: data.GroupName.ValueString(),
-		RoleID:    data.RoleID.ValueString(),
+		ProviderID:       data.ProviderID.ValueString(),
+		GroupExternalID:  data.GroupName.ValueString(),
+		GroupDisplayName: data.GroupName.ValueString(),
+		RoleID:           data.RoleID.ValueString(),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Create Group Mapping Error", fmt.Sprintf("Unable to create group mapping: %s", err))
@@ -97,6 +109,9 @@ func (r *GroupMappingResource) Read(ctx context.Context, req resource.ReadReques
 	}
 
 	mapping, err := r.client.GetGroupMapping(data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Group Mapping Error", fmt.Sprintf("Unable to read group mapping: %s", err))
 		return
@@ -106,14 +121,46 @@ func (r *GroupMappingResource) Read(ctx context.Context, req resource.ReadReques
 		return
 	}
 
-	data.GroupName = types.StringValue(mapping.GroupName)
-	data.RoleID = types.StringValue(mapping.RoleID)
+	// Entra IDs are UUIDs the backend may return in another case: keep the configured spelling when equal.
+	data.GroupName = sameFold(data.GroupName, mapping.GroupExternalID)
+	if mapping.ProviderID != "" {
+		data.ProviderID = sameFold(data.ProviderID, mapping.ProviderID)
+	}
+	data.RoleID = sameFold(data.RoleID, mapping.RoleID)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-func (r *GroupMappingResource) Update(_ context.Context, _ resource.UpdateRequest, _ *resource.UpdateResponse) {
-	// Group mappings are immutable; changes require destroy and recreate.
+func (r *GroupMappingResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	// Every attribute forces replacement; the only in-place change is provider_id filled in on a state that had none
+	// (see providerIDChanged), which is already the backend's value, so the plan is the new state.
+	var plan GroupMappingResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// providerIDChanged replaces the mapping only when a known provider_id changes; a null one (state from an older
+// provider version) is filled in without destroying the mapping.
+func providerIDChanged(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+	resp.RequiresReplace = !req.StateValue.IsNull() && !strings.EqualFold(req.StateValue.ValueString(), req.PlanValue.ValueString())
+}
+
+// replaceIfIDChanged forces replacement when an ID changes, but not when only its letter case does (states written by
+// older provider versions hold the backend's lower-case spelling).
+var replaceIfIDChanged = []planmodifier.String{stringplanmodifier.RequiresReplaceIf(
+	func(_ context.Context, req planmodifier.StringRequest, resp *stringplanmodifier.RequiresReplaceIfFuncResponse) {
+		resp.RequiresReplace = req.PlanValue.IsUnknown() || !strings.EqualFold(req.StateValue.ValueString(), req.PlanValue.ValueString())
+	}, "Replace when the ID changes (ignoring letter case).", "Replace when the ID changes (ignoring letter case).")}
+
+// sameFold returns the current value when it equals remote ignoring case, else remote.
+func sameFold(current types.String, remote string) types.String {
+	if !current.IsNull() && strings.EqualFold(current.ValueString(), remote) {
+		return current
+	}
+	return types.StringValue(remote)
 }
 
 func (r *GroupMappingResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
@@ -123,7 +170,7 @@ func (r *GroupMappingResource) Delete(ctx context.Context, req resource.DeleteRe
 		return
 	}
 
-	if err := r.client.DeleteGroupMapping(data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteGroupMapping(data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete Group Mapping Error", fmt.Sprintf("Unable to delete group mapping: %s", err))
 		return
 	}

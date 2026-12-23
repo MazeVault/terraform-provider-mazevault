@@ -1,6 +1,8 @@
 # mazevault_users
 
-List all users in the MazeVault instance.
+List the users the provider token may see: every user with a global `role:read`, otherwise the members of the
+organizations where the token holds `role:read` (a project grant: the members of the project's organization). Each
+user carries `organization_ids` (empty for an instance user).
 
 ## Example Usage
 

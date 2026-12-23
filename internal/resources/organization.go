@@ -2,16 +2,16 @@ package resources
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 // Ensure the implementation satisfies the expected interfaces.
@@ -127,6 +127,9 @@ func (r *OrganizationResource) Read(ctx context.Context, req resource.ReadReques
 	}
 
 	org, err := r.client.GetOrganization(state.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error reading organization",
@@ -184,28 +187,18 @@ func (r *OrganizationResource) Delete(ctx context.Context, req resource.DeleteRe
 
 	err := r.client.DeleteOrganization(state.ID.ValueString())
 	if err != nil {
-		errMsg := err.Error()
-		// Treat expected "no DELETE endpoint" responses as soft removals: the
-		// resource is gone from state but the backend object is preserved.
-		// Any other error is a hard failure that must surface to the operator.
-		// IsNotFoundError covers structured SDK 404; the string fallbacks cover
-		// 405 Method Not Allowed and "not supported" responses from older backend
-		// versions that do not return a structured APIError.
-		if mazevault.IsNotFoundError(err) ||
-			strings.Contains(errMsg, "404") ||
-			strings.Contains(errMsg, "405") ||
-			strings.Contains(errMsg, "not found") ||
-			strings.Contains(errMsg, "not supported") {
+		// The server cannot delete organizations: remove the resource from state, keep the organization.
+		if errors.Is(err, mazevault.ErrNotSupported) {
 			resp.Diagnostics.AddWarning(
 				"Organization deletion not supported",
-				"The MazeVault backend does not support deleting organizations via API. "+
-					"The resource has been removed from Terraform state. Error: "+errMsg,
+				"The MazeVault server does not delete organizations through the API. "+
+					"The resource has been removed from Terraform state; the organization still exists in MazeVault.",
 			)
 			return
 		}
 		resp.Diagnostics.AddError(
 			"Error deleting organization",
-			"Could not delete organization ID "+state.ID.ValueString()+": "+errMsg,
+			"Could not delete organization ID "+state.ID.ValueString()+": "+err.Error(),
 		)
 	}
 }

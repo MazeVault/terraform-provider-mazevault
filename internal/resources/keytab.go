@@ -5,13 +5,13 @@ import (
 	"fmt"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &KeytabResource{}
@@ -112,6 +112,9 @@ func (r *KeytabResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	kt, err := r.client.GetKeytab(data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Keytab Error", fmt.Sprintf("Unable to read keytab: %s", err))
 		return
@@ -121,7 +124,7 @@ func (r *KeytabResource) Read(ctx context.Context, req resource.ReadRequest, res
 		return
 	}
 	data.Name = types.StringValue(kt.Name)
-	data.Description = types.StringValue(kt.Description)
+	data.Description = readString(data.Description, kt.Description)
 	data.Principal = types.StringValue(kt.Principal)
 	data.CreatedAt = types.StringValue(kt.CreatedAt.Format(time.RFC3339))
 	// keytab_base64 is write-only; preserve from state
@@ -154,7 +157,7 @@ func (r *KeytabResource) Delete(ctx context.Context, req resource.DeleteRequest,
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DeleteKeytab(data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteKeytab(data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Delete Keytab Error", fmt.Sprintf("Unable to delete keytab: %s", err))
 	}
 }

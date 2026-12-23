@@ -3,16 +3,19 @@ package resources
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &CertificateTemplateResource{}
@@ -81,11 +84,12 @@ func (r *CertificateTemplateResource) Schema(_ context.Context, _ resource.Schem
 			},
 			"type": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Certificate type / subtype (e.g. `ssl_tls`, `web_server`, `client_auth`, `code_signing`). The value `pgp` is reserved for imported OpenPGP keys and is rejected.",
+				MarkdownDescription: "Certificate type / subtype (e.g. `ssl_tls`, `web_server`, `client_auth`, `code_signing`).",
 			},
 			"validity_period": schema.StringAttribute{
 				Required:            true,
-				MarkdownDescription: "Duration string for certificate validity (e.g. `8760h` for 1 year). Converted to whole days for the template.",
+				MarkdownDescription: "Certificate validity as a whole number of days: `<n>d` (e.g. `365d`) or a duration in hours (e.g. `8760h` for 1 year). Other values (fractions of a day, other units) are rejected.",
+				Validators:          []validator.String{validityPeriodValidator{}},
 			},
 			"key_usage": schema.ListAttribute{
 				ElementType:         types.StringType,
@@ -188,14 +192,22 @@ func (r *CertificateTemplateResource) Read(ctx context.Context, req resource.Rea
 
 	orgID := data.OrganizationID.ValueString()
 	if orgID == "" {
-		// Fall back to resolving via the project (e.g. after import).
-		if project, err := r.client.GetProject(data.ProjectID.ValueString()); err == nil && project != nil {
+		// Resolve via the project (after import).
+		project, err := r.client.GetProject(data.ProjectID.ValueString())
+		if err != nil {
+			resp.Diagnostics.AddError("Read Template Error", fmt.Sprintf("Unable to resolve project %s: %s", data.ProjectID.ValueString(), err))
+			return
+		}
+		if project != nil {
 			orgID = project.OrganizationID
 			data.OrganizationID = types.StringValue(orgID)
 		}
 	}
 
 	tmpl, err := r.client.GetOrgProjectTemplate(orgID, data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Template Error", fmt.Sprintf("Unable to read certificate project template: %s", err))
 		return
@@ -206,9 +218,15 @@ func (r *CertificateTemplateResource) Read(ctx context.Context, req resource.Rea
 	}
 
 	data.Name = types.StringValue(tmpl.Name)
-	// `type`/`validity_period` are stored in protocol_config as cert_type/validity_days
-	// and are not round-tripped in the same representation, so preserve the
-	// configured values instead of overwriting them.
+	// `type`/`validity_period` are stored as subtype / protocol_config.validity_days and are not round-tripped in
+	// the configured representation ("2160h" vs 90 days), so configured values are kept; after import (null) they
+	// are restored from the server.
+	if data.Type.IsNull() && tmpl.Subtype != "" {
+		data.Type = types.StringValue(tmpl.Subtype)
+	}
+	if days, ok := tmpl.ProtocolConfig["validity_days"].(float64); ok && data.ValidityPeriod.IsNull() {
+		data.ValidityPeriod = types.StringValue(fmt.Sprintf("%dd", int(days)))
+	}
 	applyProjectTemplateComputed(&data, tmpl)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -265,7 +283,11 @@ func (r *CertificateTemplateResource) buildInput(ctx context.Context, data *Cert
 		"key_algorithm": "RSA",
 		"key_size":      2048,
 	}
-	if days, ok := parseValidityDays(data.ValidityPeriod.ValueString()); ok {
+	if v := data.ValidityPeriod.ValueString(); v != "" {
+		days, ok := parseValidityDays(v)
+		if !ok {
+			diags.AddAttributeError(path.Root("validity_period"), "Invalid value", fmt.Sprintf("validity_period %q is not a whole number of days.", v))
+		}
 		protocol["validity_days"] = days
 	}
 	if len(keyUsage) > 0 {
@@ -294,6 +316,8 @@ func (r *CertificateTemplateResource) buildInput(ctx context.Context, data *Cert
 		}
 	}
 
+	// Description and Version stay nil: this resource does not manage them, so
+	// they are omitted and the backend keeps whatever was set elsewhere.
 	return &mazevault.ProjectTemplateInput{
 		Name:           data.Name.ValueString(),
 		Category:       "certificates",
@@ -330,18 +354,51 @@ func applyProjectTemplateComputed(data *CertificateTemplateResourceModel, tmpl *
 	}
 }
 
-// parseValidityDays converts a Go duration string (e.g. "8760h") to whole days.
+// parseValidityDays converts validity_period to the template's whole days: "<n>d" (e.g. "90d") or a Go duration that
+// is a whole number of days (e.g. "2160h"). Anything else cannot be sent as validity_days and is rejected.
 func parseValidityDays(s string) (int, bool) {
-	if s == "" {
+	if n, ok := strings.CutSuffix(s, "d"); ok {
+		days, err := strconv.Atoi(n)
+		return days, err == nil && days > 0
+	}
+	const day = 24 * time.Hour
+	d, err := time.ParseDuration(s)
+	if err != nil || d < day || d%day != 0 {
 		return 0, false
 	}
-	if d, err := time.ParseDuration(s); err == nil {
-		return int(d.Hours() / 24), true
-	}
-	return 0, false
+	return int(d / day), true
 }
 
-// ImportState implements resource.ResourceWithImportState.
+// validityPeriodValidator rejects a validity_period parseValidityDays cannot convert, at plan time.
+type validityPeriodValidator struct{}
+
+func (validityPeriodValidator) Description(_ context.Context) string {
+	return `value must be a whole number of days, written as "<n>d" (e.g. "90d") or in hours (e.g. "2160h")`
+}
+
+func (v validityPeriodValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (validityPeriodValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if _, ok := parseValidityDays(req.ConfigValue.ValueString()); !ok {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid value", fmt.Sprintf(
+			`%s must be a whole number of days, written as "<n>d" (e.g. "90d") or in hours (e.g. "2160h"), got %q.`,
+			req.Path, req.ConfigValue.ValueString()))
+	}
+}
+
+// ImportState implements resource.ResourceWithImportState. The template is organization-level and does not record a
+// project, so the import ID names the project the organization is resolved from: "<project_id>/<template_id>".
 func (r *CertificateTemplateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
+	parts := splitImportID(req.ID)
+	if parts == nil {
+		resp.Diagnostics.AddError("Import Error", "Import ID must be in the format \"<project_id>/<template_id>\"")
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("project_id"), parts[0])...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), parts[1])...)
 }

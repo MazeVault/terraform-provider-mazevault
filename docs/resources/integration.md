@@ -2,6 +2,8 @@
 
 External secrets store or deployment target (Azure KV, AWS SM, Kubernetes, HashiCorp Vault, …).
 
+`project_id` and `environment` cannot be changed by the API; changing either plans a replacement of the integration.
+
 ## Example Usage
 
 ```hcl

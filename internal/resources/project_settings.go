@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &ProjectSettingsResource{}
@@ -19,12 +19,11 @@ func NewProjectSettingsResource() resource.Resource { return &ProjectSettingsRes
 type ProjectSettingsResource struct{ client *mazevault.Client }
 
 type ProjectSettingsModel struct {
-	ProjectID           types.String `tfsdk:"project_id"`
-	RetentionDays       types.Int64  `tfsdk:"retention_days"`
-	SlackChannel        types.String `tfsdk:"slack_channel"`
-	OwnerEmail          types.String `tfsdk:"owner_email"`
-	SyncEnabled         types.Bool   `tfsdk:"sync_enabled"`
-	SyncIntervalMinutes types.Int64  `tfsdk:"sync_interval_minutes"`
+	ProjectID     types.String `tfsdk:"project_id"`
+	RetentionDays types.Int64  `tfsdk:"retention_days"`
+	SlackChannel  types.String `tfsdk:"slack_channel"`
+	OwnerEmail    types.String `tfsdk:"owner_email"`
+	SyncEnabled   types.Bool   `tfsdk:"sync_enabled"`
 }
 
 func (r *ProjectSettingsResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
@@ -54,11 +53,8 @@ func (r *ProjectSettingsResource) Schema(_ context.Context, _ resource.SchemaReq
 			},
 			"sync_enabled": schema.BoolAttribute{
 				Optional:            true,
-				MarkdownDescription: "Whether automatic secret synchronisation is enabled for this project.",
-			},
-			"sync_interval_minutes": schema.Int64Attribute{
-				Optional:            true,
-				MarkdownDescription: "Interval in minutes between automatic synchronisation runs.",
+				MarkdownDescription: "Deprecated: the backend neither stores nor evaluates a per-project synchronisation override (synchronisation is configured on the organization); the value is kept in state only.",
+				DeprecationMessage:  "The MazeVault backend ignores sync_enabled on project settings; configure synchronisation on the organization. The attribute will be removed.",
 			},
 		},
 	}
@@ -97,6 +93,9 @@ func (r *ProjectSettingsResource) Read(ctx context.Context, req resource.ReadReq
 		return
 	}
 	settings, err := r.client.GetProjectSettings(data.ProjectID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Project Settings Error", fmt.Sprintf("Unable to read project settings: %s", err))
 		return
@@ -104,15 +103,10 @@ func (r *ProjectSettingsResource) Read(ctx context.Context, req resource.ReadReq
 	data.RetentionDays = types.Int64Value(int64(settings.RetentionDays))
 	data.SlackChannel = types.StringValue(settings.SlackChannel)
 	data.OwnerEmail = types.StringValue(settings.OwnerEmail)
+	// sync_enabled: the backend ignores it (F-SDK-022) and answers null, so reading it back planned the
+	// configured value again on every run; the state value is kept.
 	if settings.SyncEnabled != nil {
 		data.SyncEnabled = types.BoolValue(*settings.SyncEnabled)
-	} else {
-		data.SyncEnabled = types.BoolNull()
-	}
-	if settings.SyncIntervalMinutes != nil {
-		data.SyncIntervalMinutes = types.Int64Value(int64(*settings.SyncIntervalMinutes))
-	} else {
-		data.SyncIntervalMinutes = types.Int64Null()
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
@@ -146,10 +140,6 @@ func projectSettingsRequest(m ProjectSettingsModel) *mazevault.UpdateProjectSett
 	if !m.SyncEnabled.IsNull() && !m.SyncEnabled.IsUnknown() {
 		v := m.SyncEnabled.ValueBool()
 		r.SyncEnabled = &v
-	}
-	if !m.SyncIntervalMinutes.IsNull() && !m.SyncIntervalMinutes.IsUnknown() {
-		v := int(m.SyncIntervalMinutes.ValueInt64())
-		r.SyncIntervalMinutes = &v
 	}
 	return r
 }

@@ -54,8 +54,8 @@ resource "mazevault_certificate_template" "sslmarket_dv" {
 |----------|----------|-------------|
 | `project_id` | yes | Project that owns the template. Changing forces replacement. |
 | `name` | yes | Template name. |
-| `type` | yes | Template type (e.g. `tls_server`, `tls_client`, `code_signing`). The value `pgp` is reserved for imported OpenPGP keys and is rejected. |
-| `validity_period` | yes | Duration string for certificate validity (e.g. `8760h`). |
+| `type` | yes | Template type (e.g. `tls_server`, `tls_client`, `code_signing`). |
+| `validity_period` | yes | Certificate validity as a whole number of days: `<n>d` (e.g. `365d`) or hours (e.g. `8760h`). Other values are rejected at plan time. |
 | `key_usage` | no | List of X.509 key usage extensions. |
 | `challenge_type` | no | ACME challenge policy: `auto` (default), `dns-01`, `http-01`, `tls-alpn-01`. Ignored for non-ACME issuers. SSLMarket accounts in ACME mode validate via `http-01` only. |
 | `dcv_method` | no | Domain control validation method for external commercial CAs that require it (e.g. SSLMarket: `email`, `dns`, `file`). Empty uses the provider/account default. Ignored by internal and ACME issuers. |
@@ -63,6 +63,8 @@ resource "mazevault_certificate_template" "sslmarket_dv" {
 | `ca_product_id` | no | Product from the CA account catalog (commercial CAs). Determines validation level, wildcard/SAN limits and the maximum subscription length. |
 | `order_years` | no | Subscription length in years for multi-year commercial CA orders (SSLMarket, 1–6). Length of the paid order, **not** of the certificate; within the subscription the CA issues follow-up certificates itself and MazeVault adopts them without placing a new order. Empty means 1 year. |
 | `tech_contact` | no | Map with the technical contact forwarded with commercial CA orders (`title`, `firstname`, `lastname`, `email`, `tel`). Requests may override it; empty means the CA account default. |
+
+The resource does not manage the template's description and version: it never sends them, so values set in the UI are kept.
 
 ## Attribute Reference
 
@@ -72,8 +74,10 @@ resource "mazevault_certificate_template" "sslmarket_dv" {
 
 ## Import
 
-Most `mazevault_certificate_template` resources can be imported by UUID:
+The template belongs to the organization and records no project, so the import ID names the project the organization is resolved from and the template:
 
 ```
-terraform import mazevault_certificate_template.example <uuid>
+terraform import mazevault_certificate_template.example <project_id>/<template_id>
 ```
+
+After import, `type` and `validity_period` (as `<n>d`) are read from the server.

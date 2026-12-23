@@ -1,6 +1,6 @@
 # mazevault_identity_provider
 
-SAML 2.0, OIDC, or LDAP SSO provider configuration.
+Entra ID or LDAP SSO provider configuration.
 
 ## Example Usage
 

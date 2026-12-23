@@ -3,8 +3,9 @@ package resources
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -13,11 +14,60 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &CertificateRotationConfigResource{}
 var _ resource.ResourceWithImportState = &CertificateRotationConfigResource{}
+var _ resource.ResourceWithValidateConfig = &CertificateRotationConfigResource{}
+var _ resource.ResourceWithModifyPlan = &CertificateRotationConfigResource{}
+
+// certificateHookActionTypes and certificateDeliveryActionTypes are the backend's lists (postrotation.CertificateHookActionTypes
+// and CertificateDeliveryActionTypes): a certificate renewal runs only hooks after its deployment targets, and they
+// receive the certificate id only. A delivery step type needs material and belongs to mazevault_certificate_rotation_target.
+var (
+	certificateHookActionTypes     = []string{"webhook", "api_notification", "spring_actuator", "spring_actuator_refresh", "agent_command", "iis_recycle", "shell_script"}
+	certificateDeliveryActionTypes = []string{"azure_keyvault", "kubernetes_secret", "certificate_to_keyvault", "fetch_keyvault_secret",
+		"aws_secrets_manager", "gcp_secret_manager", "oci_vault",
+		"agent_secret_sync", "agent_file_sync", "agent_keystore_sync", "oracle_wallet_deploy", "weblogic_deploy"}
+)
+
+// ValidateConfig refuses the action types the backend refuses (ValidateCertificatePostRotationActions), with its wording.
+func (r *CertificateRotationConfigResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var data CertRotationConfigModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	for i, action := range data.PostRotationActions {
+		if action.Type.IsNull() || action.Type.IsUnknown() {
+			continue
+		}
+		at := path.Root("post_rotation_actions").AtListIndex(i).AtName("type")
+		switch actionType := strings.TrimSpace(action.Type.ValueString()); {
+		case slices.Contains(certificateDeliveryActionTypes, actionType):
+			resp.Diagnostics.AddAttributeError(at, "Delivery action on a certificate rotation config",
+				fmt.Sprintf("%q delivers certificate material and cannot run as a post-rotation action (it receives only the certificate id); "+
+					"deliver the renewed certificate with a mazevault_certificate_rotation_target instead.", actionType))
+		case !slices.Contains(certificateHookActionTypes, actionType):
+			resp.Diagnostics.AddAttributeError(at, "Unknown certificate post-rotation action type",
+				fmt.Sprintf("%q is not a certificate post-rotation action type; use one of %s.", actionType, strings.Join(certificateHookActionTypes, ", ")))
+		}
+	}
+}
+
+// ModifyPlan: a certificate_id of the same renewal lineage addresses the same configuration (it moves with the
+// renewals) and changes in place; another certificate replaces the resource.
+func (r *CertificateRotationConfigResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	lineageReplace(ctx, req, resp, "certificate_id", func(prior, planned string) (bool, error) {
+		if r.client == nil {
+			return false, nil
+		}
+		return sameCertificateLineage(r.client, prior, planned)
+	})
+}
 
 // NewCertificateRotationConfigResource returns a new mazevault_certificate_rotation_config resource.
 func NewCertificateRotationConfigResource() resource.Resource {
@@ -25,7 +75,8 @@ func NewCertificateRotationConfigResource() resource.Resource {
 }
 
 // CertificateRotationConfigResource manages certificate rotation settings via
-// GET/PUT /api/v1/certificates/:id/rotation/config.
+// GET/PUT /api/v1/certificates/:id/rotation/config. A renewal moves the record (same id) to the successor
+// certificate; every operation addresses the current certificate of certificate_id's renewal lineage.
 //
 // Because the backend has no hard-delete endpoint for certificate rotation configs,
 // destroying this resource disables rotation (sets enabled = false) and removes the
@@ -63,7 +114,10 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 			"This resource controls when and how a certificate is automatically renewed: " +
 			"lead time before expiry, retry behaviour, post-renewal notifications and actions.\n\n" +
 			"> **No hard-delete:** Destroying this resource disables automatic rotation and " +
-			"removes it from Terraform state.  The backend record is not deleted.",
+			"removes it from Terraform state.  The backend record is not deleted.\n\n" +
+			"An automatic renewal moves the configuration (same `id`) to the successor certificate; a refresh follows it " +
+			"and stores the successor in `certificate_id`, so the plan stays empty while `certificate_id` references " +
+			"`mazevault_certificate.<name>.id`, and destroy disables the configuration on the current certificate.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
 				Computed:    true,
@@ -73,11 +127,9 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 				},
 			},
 			"certificate_id": schema.StringAttribute{
-				Required:    true,
-				Description: "The ID of the certificate whose renewal is being configured. Changing this value forces resource replacement.",
-				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.RequiresReplace(),
-				},
+				Required: true,
+				Description: "The ID of the certificate whose renewal is being configured. A refresh stores the current certificate " +
+					"of its renewal lineage. Changing it to a certificate of another lineage forces resource replacement.",
 			},
 			"enabled": schema.BoolAttribute{
 				Optional:    true,
@@ -91,10 +143,11 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 				Description: "Cron expression for scheduled renewal (e.g. `\"0 3 * * *\"` for daily at 03:00 UTC). When set, takes precedence over `renewal_lead_days`-based scheduling.",
 			},
 			"renewal_lead_days": schema.Int64Attribute{
-				Optional:    true,
-				Computed:    true,
-				Default:     int64default.StaticInt64(30),
-				Description: "Number of days before certificate expiry to start the renewal process.  Defaults to 30.",
+				Optional:           true,
+				Computed:           true,
+				Default:            int64default.StaticInt64(30),
+				Description:        "Deprecated: stored, but the renewal scheduler does not read it. Set the lead days with `mazevault_renewal_policy.lead_days`, on the certificate or on the CA account. Defaults to 30.",
+				DeprecationMessage: "The renewal scheduler does not read renewal_lead_days of the rotation config; set the lead days with mazevault_renewal_policy (lead_days), on the certificate or on the CA account. The attribute will be removed.",
 			},
 			"max_retry_attempts": schema.Int64Attribute{
 				Optional:    true,
@@ -112,7 +165,8 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 				Optional:    true,
 				Computed:    true,
 				Default:     int64default.StaticInt64(10),
-				Description: "Maximum execution time in minutes before the renewal is considered timed out.  Defaults to 10.",
+				Validators:  []validator.Int64{Int64Between(1, 60)},
+				Description: "Maximum time in minutes one attempt of the renewal workflow may run on a gateway before it is considered timed out, 1 to 60.  Defaults to 10.",
 			},
 			"notification_emails": schema.ListAttribute{
 				Optional:    true,
@@ -147,7 +201,7 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{
 							Required:    true,
-							Description: "Action type. Supported values: `spring_actuator_refresh`, `webhook`, `agent_command`, `shell_script`, `azure_keyvault`, `kubernetes_secret`, `iis_recycle`.",
+							Description: "Action type: `webhook`, `api_notification`, `spring_actuator_refresh` (or `spring_actuator`), `agent_command`, `iis_recycle`, `shell_script`; any other type is refused at plan time and by the backend. These are hooks run after the deployment targets with the certificate id only; the delivery step types (`azure_keyvault`, `kubernetes_secret`, `certificate_to_keyvault`, `fetch_keyvault_secret`, the cloud vaults, `agent_*_sync`, `oracle_wallet_deploy`, `weblogic_deploy`) deliver certificate material and cannot run here — deliver the renewed certificate with `mazevault_certificate_rotation_target`. `agent_command` / `iis_recycle` need `config.agent_id`; `shell_script` needs `gateway_id` (scripts run only on a gateway). Host actions run on the gateway serving the certificate's environment.",
 						},
 						"config": schema.MapAttribute{
 							Optional:    true,
@@ -163,12 +217,13 @@ func (r *CertificateRotationConfigResource) Schema(_ context.Context, _ resource
 						"on_failure": schema.StringAttribute{
 							Optional:    true,
 							Computed:    true,
-							Description: "Behaviour on failure: `continue`, `rollback`, or `notify`.",
+							Description: postActionOnFailureDescription,
+							Validators:  []validator.String{OneOfString(postActionOnFailureValues...)},
 						},
 						"gateway_id": schema.StringAttribute{
 							Optional:    true,
 							Computed:    true,
-							Description: "Pin this action to a specific gateway ID instead of using environment-based routing.",
+							Description: "Run this action on a specific gateway instead of the one serving the certificate's environment. Required for shell_script. Must be a registered remote gateway that serves the certificate's environment (or target_environment).",
 						},
 						"target_environment": schema.StringAttribute{
 							Optional:    true,
@@ -209,15 +264,28 @@ func (r *CertificateRotationConfigResource) Create(ctx context.Context, req reso
 		return
 	}
 
-	cfg, err := r.client.UpdateCertificateRotationConfig(data.CertificateID.ValueString(), updateReq)
+	cfg, err := r.putOnCurrentCertificate(data.CertificateID.ValueString(), updateReq)
 	if err != nil {
 		resp.Diagnostics.AddError("Client Error",
 			fmt.Sprintf("Unable to create certificate rotation config for %s: %s", data.CertificateID.ValueString(), err))
 		return
 	}
 
+	planned := data.CertificateID
 	populateCertRotationState(ctx, &data, cfg, &resp.Diagnostics)
+	data.CertificateID = planned // the configured value; a refresh stores the current certificate
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+// putOnCurrentCertificate writes the configuration of the current certificate of certificateID's renewal lineage.
+func (r *CertificateRotationConfigResource) putOnCurrentCertificate(certificateID string, req *mazevault.UpdateCertRotationConfigRequest) (*mazevault.CertificateRotationConfigDetail, error) {
+	var cfg *mazevault.CertificateRotationConfigDetail
+	_, err := r.client.WithCurrentCertificate(certificateID, func(current string) error {
+		var putErr error
+		cfg, putErr = r.client.UpdateCertificateRotationConfig(current, req)
+		return putErr
+	})
+	return cfg, err
 }
 
 func (r *CertificateRotationConfigResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -227,7 +295,14 @@ func (r *CertificateRotationConfigResource) Read(ctx context.Context, req resour
 		return
 	}
 
-	cfg, err := r.client.GetCertificateRotationConfig(data.CertificateID.ValueString())
+	// A renewal moved the configuration to the successor: read it on the current certificate of the lineage.
+	current, err := currentCertificateID(r.client, data.CertificateID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError("Client Error",
+			fmt.Sprintf("Unable to resolve the current certificate of %s: %s", data.CertificateID.ValueString(), err))
+		return
+	}
+	cfg, err := r.client.GetCertificateRotationConfig(current)
 	if err != nil {
 		if mazevault.IsNotFoundError(err) {
 			resp.State.RemoveResource(ctx)
@@ -243,6 +318,9 @@ func (r *CertificateRotationConfigResource) Read(ctx context.Context, req resour
 	}
 
 	populateCertRotationState(ctx, &data, cfg, &resp.Diagnostics)
+	if cfg.CertificateID == "" {
+		data.CertificateID = types.StringValue(current)
+	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -258,18 +336,21 @@ func (r *CertificateRotationConfigResource) Update(ctx context.Context, req reso
 		return
 	}
 
-	cfg2, err := r.client.UpdateCertificateRotationConfig(data.CertificateID.ValueString(), updateReq2)
+	cfg2, err := r.putOnCurrentCertificate(data.CertificateID.ValueString(), updateReq2)
 	if err != nil {
 		resp.Diagnostics.AddError("Client Error",
 			fmt.Sprintf("Unable to update certificate rotation config for %s: %s", data.CertificateID.ValueString(), err))
 		return
 	}
 
+	planned := data.CertificateID
 	populateCertRotationState(ctx, &data, cfg2, &resp.Diagnostics)
+	data.CertificateID = planned
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
-// Delete disables automatic rotation (no hard-delete endpoint exists on the backend).
+// Delete disables automatic rotation on the current certificate of the lineage (no hard-delete endpoint exists on
+// the backend).
 func (r *CertificateRotationConfigResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var data CertRotationConfigModel
 	resp.Diagnostics.Append(req.State.Get(ctx, &data)...)
@@ -279,9 +360,17 @@ func (r *CertificateRotationConfigResource) Delete(ctx context.Context, req reso
 
 	disabled := false
 	disableReq := &mazevault.UpdateCertRotationConfigRequest{Enabled: &disabled}
-	if _, err := r.client.UpdateCertificateRotationConfig(data.CertificateID.ValueString(), disableReq); err != nil {
-		// Treat 404 as already gone.
-		if mazevault.IsNotFoundError(err) {
+	if _, err := r.putOnCurrentCertificate(data.CertificateID.ValueString(), disableReq); err != nil {
+		switch {
+		case mazevault.IsNotFoundError(err):
+			// already gone
+			return
+		case mazevault.ErrorCode(err) == mazevault.ErrCodeCertificateSuperseded:
+			// Superseded without a successor the backend names: the configuration went with the renewal, and the
+			// superseded record accepts no rotation changes, so there is nothing left to disable on it.
+			resp.Diagnostics.AddWarning("Rotation config follows the renewed certificate",
+				fmt.Sprintf("Certificate %s was superseded by an automatic renewal and the backend does not name its successor; its "+
+					"rotation configuration stays active on the successor. Import the successor to keep managing it.", data.CertificateID.ValueString()))
 			return
 		}
 		resp.Diagnostics.AddError("Client Error",
@@ -308,12 +397,16 @@ func buildCertRotationRequest(ctx context.Context, data *CertRotationConfigModel
 		TimeoutMinutes:    &timeout,
 	}
 
+	// notification_emails is Optional+Computed: null or unknown keeps the backend's list (nil goes out as null), an
+	// explicit [] clears it (ElementsAs gives an empty, non-nil slice). No post_rotation_actions block clears the
+	// actions (#120522).
 	var emails []string
 	if !data.NotificationEmails.IsNull() && !data.NotificationEmails.IsUnknown() {
 		d.Append(data.NotificationEmails.ElementsAs(ctx, &emails, false)...)
 	}
 	req.NotificationEmails = emails
 
+	req.PostRotationActions = make([]mazevault.PostRotationActionWF, 0, len(data.PostRotationActions))
 	for _, a := range data.PostRotationActions {
 		cfg := make(map[string]string)
 		if !a.Config.IsNull() && !a.Config.IsUnknown() {
@@ -350,27 +443,9 @@ func populateCertRotationState(ctx context.Context, data *CertRotationConfigMode
 		data.NotificationEmails = emails
 	}
 
-	// Restore post_rotation_actions from server for drift detection.
-	if len(cfg.PostRotationActions) > 0 {
-		actions := make([]PostRotationActionModel, 0, len(cfg.PostRotationActions))
-		for _, a := range cfg.PostRotationActions {
-			cfgMap, cfgDiags := types.MapValueFrom(ctx, types.StringType, a.Config)
-			d.Append(cfgDiags...)
-			if d.HasError() {
-				return
-			}
-			actions = append(actions, PostRotationActionModel{
-				Type:              types.StringValue(a.Type),
-				Config:            cfgMap,
-				Order:             types.Int64Value(int64(a.Order)),
-				OnFailure:         types.StringValue(a.OnFailure),
-				GatewayID:         types.StringValue(a.GatewayID),
-				TargetEnvironment: types.StringValue(a.TargetEnvironment),
-			})
-		}
-		data.PostRotationActions = actions
-	} else if data.PostRotationActions == nil {
-		data.PostRotationActions = []PostRotationActionModel{}
+	data.PostRotationActions = readPostActions(ctx, data.PostRotationActions, cfg.PostRotationActions, d)
+	if d.HasError() {
+		return
 	}
 
 	if cfg.LastRotatedAt != nil {

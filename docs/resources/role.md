@@ -2,6 +2,8 @@
 
 Custom RBAC role with a named permission set.
 
+The MazeVault API can neither change nor delete a role. Changing `display_name`, `description` or `permissions` while keeping `name` therefore fails at plan time: change the role in MazeVault (and the configuration to match), or give it a new `name`, which creates a new role (the old one stays in MazeVault). A create that finds a role with the same `name` adopts it only when its values match the configuration.
+
 ## Example Usage
 
 ```hcl

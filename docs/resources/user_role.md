@@ -1,6 +1,6 @@
 # mazevault_user_role
 
-Assigns an RBAC role to a user within a project scope.
+Assigns an RBAC role to a user globally, in one organization (`organization_id`) or in one project (`project_id`). The role applies in every environment of its scope; the former `environment` argument has been removed.
 
 ## Example Usage
 

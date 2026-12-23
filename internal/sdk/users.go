@@ -3,9 +3,11 @@ package mazevault
 import (
 	"fmt"
 	"net/http"
+	"strings"
 )
 
-// ListUsers lists all users in the system
+// ListUsers lists the users the caller may see: every user with a global role:read, else the members of the
+// organizations (and of its projects' organizations) where it holds role:read.
 func (c *Client) ListUsers() ([]User, error) {
 	r, err := c.newRequest(http.MethodGet, "/api/v1/rbac/users", nil)
 	if err != nil {
@@ -18,17 +20,48 @@ func (c *Client) ListUsers() ([]User, error) {
 	return resp, nil
 }
 
-// CreateUser creates a new user account
-func (c *Client) CreateUser(req *CreateUserRequest) (*User, error) {
+// CreateUser creates a local user account without a password; activate it with ActivateUser.
+func (c *Client) CreateUser(req *CreateUserRequest) (*CreateUserResponse, error) {
 	r, err := c.newRequest(http.MethodPost, "/api/v1/rbac/users", req)
 	if err != nil {
 		return nil, err
 	}
-	var resp User
+	var resp CreateUserResponse
 	if err := c.Do(r, &resp); err != nil {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+// ActivateUser sets the password of a local account with the token of its activation link.
+func (c *Client) ActivateUser(token, password string) error {
+	r, err := c.newRequest(http.MethodPost, "/api/v1/auth/activate", map[string]string{"token": token, "password": password})
+	if err != nil {
+		return err
+	}
+	return c.Do(r, nil)
+}
+
+// ActivationToken extracts the token from an activation link (<base>/activate#token=<token>).
+func ActivationToken(activationURL string) (string, error) {
+	_, token, ok := strings.Cut(activationURL, "#token=")
+	if !ok || token == "" {
+		return "", fmt.Errorf("the backend returned no activation link")
+	}
+	return token, nil
+}
+
+// SetUserOrganizations sets the organizations a user belongs to (at most one; none makes an instance user). Needs
+// role:write globally.
+func (c *Client) SetUserOrganizations(id string, organizationIDs []string) error {
+	if organizationIDs == nil {
+		organizationIDs = []string{}
+	}
+	r, err := c.newRequest(http.MethodPut, "/api/v1/rbac/users/"+id+"/organizations", map[string][]string{"organization_ids": organizationIDs})
+	if err != nil {
+		return err
+	}
+	return c.Do(r, nil)
 }
 
 // DeleteUser deletes a user account

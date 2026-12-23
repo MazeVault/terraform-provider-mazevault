@@ -5,17 +5,9 @@ import (
 	"net/http"
 )
 
-// ListKeytabs lists all keytabs
+// ListKeytabs lists all keytabs, reading every page of the backend's paginated response.
 func (c *Client) ListKeytabs() ([]Keytab, error) {
-	r, err := c.newRequest(http.MethodGet, "/api/v1/keytabs", nil)
-	if err != nil {
-		return nil, err
-	}
-	var resp []Keytab
-	if err := c.Do(r, &resp); err != nil {
-		return nil, err
-	}
-	return resp, nil
+	return listAllPages[Keytab](c, "/api/v1/keytabs")
 }
 
 // ImportKeytab imports a new keytab

@@ -4,13 +4,13 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &ConsistencyGroupResource{}
@@ -49,8 +49,9 @@ func (r *ConsistencyGroupResource) Schema(_ context.Context, _ resource.SchemaRe
 				},
 			},
 			"project_id": schema.StringAttribute{
-				Required:    true,
-				Description: "The ID of the project this group belongs to.",
+				Required:      true,
+				Description:   "The ID of the project this group belongs to. Changing it re-creates the group.",
+				PlanModifiers: replaceIfIDChanged,
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
@@ -130,6 +131,9 @@ func (r *ConsistencyGroupResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	group, err := r.client.GetConsistencyGroup(data.ID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to read consistency group %s: %s", data.ID.ValueString(), err))
 		return
@@ -140,8 +144,8 @@ func (r *ConsistencyGroupResource) Read(ctx context.Context, req resource.ReadRe
 	}
 
 	data.Name = types.StringValue(group.Name)
-	data.Description = types.StringValue(group.Description)
-	data.ProjectID = types.StringValue(group.ProjectID)
+	data.Description = readString(data.Description, group.Description)
+	data.ProjectID = sameFold(data.ProjectID, group.ProjectID)
 
 	secretKeysList, diags := types.ListValueFrom(ctx, types.StringType, group.SecretKeys)
 	resp.Diagnostics.Append(diags...)
@@ -183,7 +187,6 @@ func (r *ConsistencyGroupResource) Update(ctx context.Context, req resource.Upda
 	}
 
 	data.Name = types.StringValue(group.Name)
-	data.Description = types.StringValue(group.Description)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 }
 
@@ -194,7 +197,7 @@ func (r *ConsistencyGroupResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
-	if err := r.client.DeleteConsistencyGroup(data.ID.ValueString()); err != nil {
+	if err := ignoreNotFound(r.client.DeleteConsistencyGroup(data.ID.ValueString())); err != nil {
 		resp.Diagnostics.AddError("Client Error", fmt.Sprintf("Unable to delete consistency group %s: %s", data.ID.ValueString(), err))
 	}
 }

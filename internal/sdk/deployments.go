@@ -1,10 +1,13 @@
 package mazevault
 
-import "net/http"
+import (
+	"net/http"
+	"net/url"
+)
 
-// ListDeployments lists agent deployment packages
-func (c *Client) ListDeployments() ([]Deployment, error) {
-	r, err := c.newRequest(http.MethodGet, "/api/v1/deployments/", nil)
+// ListDeployments lists the agent deployment packages of an organization (the backend requires organization_id).
+func (c *Client) ListDeployments(organizationID string) ([]Deployment, error) {
+	r, err := c.newRequest(http.MethodGet, "/api/v1/deployments/?organization_id="+url.QueryEscape(organizationID), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -28,9 +31,9 @@ func (c *Client) CreateDeployment(req *CreateDeploymentRequest) (*Deployment, er
 	return &resp, nil
 }
 
-// GetDeployment retrieves a deployment by scanning the list (no dedicated GET endpoint)
-func (c *Client) GetDeployment(id string) (*Deployment, error) {
-	all, err := c.ListDeployments()
+// GetDeployment retrieves a deployment of an organization by scanning its list (no dedicated GET endpoint)
+func (c *Client) GetDeployment(id, organizationID string) (*Deployment, error) {
+	all, err := c.ListDeployments(organizationID)
 	if err != nil {
 		return nil, err
 	}
@@ -39,14 +42,14 @@ func (c *Client) GetDeployment(id string) (*Deployment, error) {
 			return &all[i], nil
 		}
 	}
-	return nil, nil
+	return nil, notFound("deployment", id)
 }
 
 // DeleteDeployment soft-deletes a deployment record, invalidating its bootstrap
 // token and generated install script. It does NOT affect agents already
 // registered from the deployment. Scoped to the owning organization.
 func (c *Client) DeleteDeployment(id, organizationID string) error {
-	r, err := c.newRequest(http.MethodDelete, "/api/v1/deployments/"+id+"?organization_id="+organizationID, nil)
+	r, err := c.newRequest(http.MethodDelete, "/api/v1/deployments/"+id+"?organization_id="+url.QueryEscape(organizationID), nil)
 	if err != nil {
 		return err
 	}

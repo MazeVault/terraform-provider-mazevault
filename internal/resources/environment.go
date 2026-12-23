@@ -6,13 +6,13 @@ import (
 	"regexp"
 	"strings"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &EnvironmentResource{}
@@ -110,6 +110,13 @@ func (r *EnvironmentResource) Create(ctx context.Context, req resource.CreateReq
 		wantSlug := deriveSlug(data.Slug.ValueString(), wantName)
 		for _, e := range envs {
 			if e.Name == wantName || e.Slug == wantSlug {
+				if diff := adoptionConflicts(data, e); len(diff) > 0 {
+					resp.Diagnostics.AddError("Create Environment Error", fmt.Sprintf(
+						"Environment %q already exists in organization %s with %s, which the configuration does not match. "+
+							"Import it (terraform import <address> %s/%s) or change the configuration.",
+						e.Name, data.OrganizationID.ValueString(), strings.Join(diff, ", "), data.OrganizationID.ValueString(), e.Name))
+					return
+				}
 				data.ID = types.StringValue(e.ID)
 				data.Slug = types.StringValue(e.Slug)
 				data.IsProduction = types.BoolValue(e.IsProduction)
@@ -135,6 +142,9 @@ func (r *EnvironmentResource) Read(ctx context.Context, req resource.ReadRequest
 		return
 	}
 	envs, err := r.client.ListEnvironments(data.OrganizationID.ValueString())
+	if removedOnNotFound(ctx, err, resp) {
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Read Environments Error", fmt.Sprintf("Unable to list environments: %s", err))
 		return
@@ -187,9 +197,22 @@ func (r *EnvironmentResource) Delete(ctx context.Context, req resource.DeleteReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.RemoveEnvironment(data.OrganizationID.ValueString(), data.ID.ValueString()); err != nil {
+	if err := r.client.RemoveEnvironment(data.OrganizationID.ValueString(), data.ID.ValueString()); err != nil && !mazevault.IsNotFoundError(err) {
 		resp.Diagnostics.AddError("Delete Environment Error", fmt.Sprintf("Unable to delete environment: %s", err))
 	}
+}
+
+// adoptionConflicts lists the flags of an existing environment that differ from the configured (known) values;
+// adopting it anyway would report success with a state that contradicts the plan.
+func adoptionConflicts(plan EnvironmentModel, e mazevault.Environment) []string {
+	var diff []string
+	if !plan.IsProduction.IsNull() && !plan.IsProduction.IsUnknown() && e.IsProduction != plan.IsProduction.ValueBool() {
+		diff = append(diff, fmt.Sprintf("is_production = %t", e.IsProduction))
+	}
+	if !plan.IncidentAutoEscalation.IsNull() && !plan.IncidentAutoEscalation.IsUnknown() && e.IncidentAutoEscalation != plan.IncidentAutoEscalation.ValueBool() {
+		diff = append(diff, fmt.Sprintf("incident_auto_escalation = %t", e.IncidentAutoEscalation))
+	}
+	return diff
 }
 
 // deriveSlug returns slug if non-empty, otherwise derives one from name by

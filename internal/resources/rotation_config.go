@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	mazevault "github.com/MazeVault/maze-core/sdks/go"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
@@ -12,7 +12,9 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	mazevault "mazevault.com/sdks/go"
 )
 
 var _ resource.Resource = &RotationConfigResource{}
@@ -145,7 +147,7 @@ func (r *RotationConfigResource) Schema(_ context.Context, _ resource.SchemaRequ
 					Attributes: map[string]schema.Attribute{
 						"type": schema.StringAttribute{
 							Required:    true,
-							Description: "Action type. Supported values: `spring_actuator_refresh`, `webhook`, `agent_command`, `shell_script`, `azure_keyvault`, `kubernetes_secret`, `iis_recycle`.",
+							Description: "Action type. Supported values: `spring_actuator_refresh`, `webhook`, `agent_command`, `shell_script` (runs only on a gateway: set `gateway_id`), `azure_keyvault`, `kubernetes_secret`, `iis_recycle`.",
 						},
 						"config": schema.MapAttribute{
 							Optional:    true,
@@ -158,7 +160,8 @@ func (r *RotationConfigResource) Schema(_ context.Context, _ resource.SchemaRequ
 						},
 						"on_failure": schema.StringAttribute{
 							Optional:    true,
-							Description: "Behaviour on failure: `continue`, `rollback`, or `notify`.",
+							Description: postActionOnFailureDescription,
+							Validators:  []validator.String{OneOfString(postActionOnFailureValues...)},
 						},
 						"gateway_id": schema.StringAttribute{
 							Optional:    true,
@@ -267,51 +270,31 @@ func (r *RotationConfigResource) Read(ctx context.Context, req resource.ReadRequ
 	data.ID = types.StringValue(cfg.ID)
 	data.SecretID = types.StringValue(cfg.SecretID)
 	data.Enabled = types.BoolValue(cfg.Enabled)
-	if cfg.Schedule != "" || !data.Schedule.IsNull() {
-		data.Schedule = types.StringValue(cfg.Schedule)
-	}
+	data.Schedule = readString(data.Schedule, cfg.Schedule)
 	data.RotationIntervalDays = types.Int64Value(int64(cfg.RotationIntervalDays))
 
-	// An absent list from the backend (null) and an explicitly empty list in the
-	// configuration mean the same thing; keep the configured shape so neither
-	// `[]` nor an omitted attribute produces a perpetual diff.
-	if len(cfg.NotificationEmails) > 0 {
+	// The backend's list is the truth. An empty one keeps the state's shape when that is null or `[]` (neither an
+	// omitted attribute nor `[]` plans a change) and becomes `[]` when the state still holds addresses, so a list
+	// emptied outside Terraform shows up as drift (#120522).
+	switch {
+	case len(cfg.NotificationEmails) > 0:
 		emails, diags := types.ListValueFrom(ctx, types.StringType, cfg.NotificationEmails)
 		resp.Diagnostics.Append(diags...)
 		if !resp.Diagnostics.HasError() {
 			data.NotificationEmails = emails
 		}
-	} else if data.NotificationEmails.IsUnknown() {
+	case data.NotificationEmails.IsNull() || data.NotificationEmails.IsUnknown():
 		data.NotificationEmails = types.ListNull(types.StringType)
+	default:
+		data.NotificationEmails = types.ListValueMust(types.StringType, []attr.Value{})
 	}
 
-	// Restore post_actions from the server response.
-	if len(cfg.PostActions) > 0 {
-		actions := make([]PostRotationActionModel, 0, len(cfg.PostActions))
-		for _, a := range cfg.PostActions {
-			cfgMap, cfgDiags := types.MapValueFrom(ctx, types.StringType, a.Config)
-			resp.Diagnostics.Append(cfgDiags...)
-			if resp.Diagnostics.HasError() {
-				return
-			}
-			actions = append(actions, PostRotationActionModel{
-				Type:              types.StringValue(a.Type),
-				Config:            cfgMap,
-				Order:             types.Int64Value(int64(a.Order)),
-				OnFailure:         types.StringValue(a.OnFailure),
-				GatewayID:         types.StringValue(a.GatewayID),
-				TargetEnvironment: types.StringValue(a.TargetEnvironment),
-			})
-		}
-		data.PostActions = actions
-	} else if data.PostActions == nil {
-		data.PostActions = []PostRotationActionModel{}
+	data.PostActions = readPostActions(ctx, data.PostActions, cfg.PostActions, &resp.Diagnostics)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
-	if cfg.TargetEnvironment != "" {
-		data.TargetEnvironment = types.StringValue(cfg.TargetEnvironment)
-	}
-
+	data.LastError = types.StringNull() // a cleared error leaves the state; only apply keeps the planned one
 	populateRotationConfigState(&data, cfg)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -330,13 +313,19 @@ func (r *RotationConfigResource) Update(ctx context.Context, req resource.Update
 		RotationIntervalDays: int(data.RotationIntervalDays.ValueInt64()),
 	}
 
-	var emails []string
+	// A list missing from the configuration or empty clears the stored one: the SDK sends a non-nil empty slice as
+	// [], while nil would keep it (#120522).
+	emails := []string{}
 	resp.Diagnostics.Append(data.NotificationEmails.ElementsAs(ctx, &emails, false)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	if emails == nil {
+		emails = []string{}
+	}
 	updateReq.NotificationEmails = emails
 
+	updateReq.PostActions = make([]mazevault.PostRotationActionWF, 0, len(data.PostActions))
 	for _, a := range data.PostActions {
 		cfg := make(map[string]string)
 		resp.Diagnostics.Append(a.Config.ElementsAs(ctx, &cfg, false)...)
@@ -363,9 +352,6 @@ func (r *RotationConfigResource) Update(ctx context.Context, req resource.Update
 	}
 
 	data.SecretID = types.StringValue(cfg.SecretID)
-	if cfg.TargetEnvironment != "" {
-		data.TargetEnvironment = types.StringValue(cfg.TargetEnvironment)
-	}
 	populateRotationConfigState(&data, cfg)
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
@@ -404,19 +390,8 @@ func populateRotationConfigState(data *RotationConfigResourceModel, cfg *mazevau
 		data.Status = types.StringNull()
 	}
 
-	if cfg.LastError != "" {
-		data.LastError = types.StringValue(cfg.LastError)
-	} else {
-		data.LastError = types.StringNull()
-	}
-
-	if data.TargetEnvironment.IsUnknown() {
-		if cfg.TargetEnvironment != "" {
-			data.TargetEnvironment = types.StringValue(cfg.TargetEnvironment)
-		} else {
-			data.TargetEnvironment = types.StringNull()
-		}
-	}
+	data.LastError = keepIfEmpty(data.LastError, cfg.LastError)
+	data.TargetEnvironment = keepIfEmpty(data.TargetEnvironment, cfg.TargetEnvironment)
 
 	if cfg.LastRotatedAt != nil {
 		data.LastRotatedAt = types.StringValue(cfg.LastRotatedAt.Format("2006-01-02T15:04:05Z07:00"))
