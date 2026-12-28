@@ -1,6 +1,6 @@
 # mazevault_sync_rule
 
-Manages a synchronization rule between MazeVault and an external secret provider (Azure Key Vault, GitHub Actions, GitLab, etc.).
+Manages a synchronization rule between MazeVault and an external secret provider, such as Azure Key Vault.
 
 ## Example Usage
 
@@ -22,7 +22,7 @@ resource "mazevault_sync_rule" "akv_pull" {
 
 - `name` - (Required) Human-readable name for the sync rule.
 - `project_id` - (Required) The project this sync rule belongs to. Immutable (forces replacement).
-- `integration_id` - (Required) The integration (Azure KV, GitHub Actions, etc.) used for synchronization.
+- `integration_id` - (Required) The integration (for example Azure Key Vault) used for synchronization.
 - `target_environment` - (Optional) The MazeVault environment to synchronize secrets into (e.g. `production`, `staging`).
 - `source_path` - (Optional) Path prefix in the external system (e.g. `/secret/data/myapp` or `secrets/APP_`).
 - `key_transform_template` - (Optional) Template for transforming key names, sent as the backend's `key_transform.template`. It must contain exactly one `{{key}}` placeholder (e.g. `app-{{key}}`; `{{secret_key}}` and `{{source_key}}` are accepted as aliases). Removing the attribute clears the transform on the backend.

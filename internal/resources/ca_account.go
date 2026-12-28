@@ -168,21 +168,24 @@ func mergeWriteOnlyCredentials(ctx context.Context, cfg map[string]string, wo ty
 	return nil
 }
 
-// writeOnlyCredentialsConfigured reports whether credentials_wo carries at least one non-empty value.
-func writeOnlyCredentialsConfigured(ctx context.Context, wo types.Map) bool {
+// writeOnlyCredentialsConfigured reports whether credentials_wo carries at least one non-empty value, and whether that
+// cannot be told yet: terraform validate and plan check a value from a variable or another resource before it is known.
+func writeOnlyCredentialsConfigured(ctx context.Context, wo types.Map) (configured, unknown bool) {
 	if wo.IsNull() || wo.IsUnknown() {
-		return false
+		return false, wo.IsUnknown()
 	}
-	var generic map[string]string
+	var generic map[string]types.String
 	if wo.ElementsAs(ctx, &generic, false).HasError() {
-		return false
+		return false, false
 	}
 	for _, value := range generic {
-		if value != "" {
-			return true
+		if value.IsNull() { // apply refuses such a map, so plan has to
+			return false, false
 		}
+		configured = configured || value.ValueString() != ""
+		unknown = unknown || value.IsUnknown()
 	}
-	return false
+	return configured, unknown
 }
 
 // validateWriteOnlyCredentials enforces the write-only contract shared with mazevault_secret:
@@ -191,18 +194,18 @@ func writeOnlyCredentialsConfigured(ctx context.Context, wo types.Map) bool {
 // both be set for the same account.
 func validateWriteOnlyCredentials(ctx context.Context, data CAAccountModel) diag.Diagnostics {
 	var diags diag.Diagnostics
-	hasWO := writeOnlyCredentialsConfigured(ctx, data.CredentialsWO)
+	hasWO, unknownWO := writeOnlyCredentialsConfigured(ctx, data.CredentialsWO)
 	hasVersion := !data.CredentialsWOV.IsNull() && !data.CredentialsWOV.IsUnknown()
 	hasStored := !data.Credentials.IsNull() && !data.Credentials.IsUnknown() && len(data.Credentials.Elements()) > 0
 	if hasWO && hasStored {
 		diags.AddAttributeError(path.Root("credentials_wo"), "Conflicting credential inputs",
 			"Use either `credentials` (stored in Terraform state) or `credentials_wo` (write-only), not both.")
 	}
-	if hasWO && !hasVersion {
+	if hasWO && data.CredentialsWOV.IsNull() { // a version not known yet is not missing
 		diags.AddAttributeError(path.Root("credentials_wo_version"), "Missing write-only version",
 			"`credentials_wo_version` must be set when `credentials_wo` is configured; increment it to re-send the credentials.")
 	}
-	if !hasWO && hasVersion && !data.CredentialsWO.IsUnknown() {
+	if !hasWO && !unknownWO && hasVersion {
 		diags.AddAttributeError(path.Root("credentials_wo_version"), "Version without write-only credentials",
 			"`credentials_wo_version` only has meaning together with `credentials_wo`.")
 	}
@@ -264,12 +267,17 @@ func (data CAAccountModel) validateSettingsHaveNoSecrets(ctx context.Context) di
 	if data.Settings.IsNull() || data.Settings.IsUnknown() {
 		return diags
 	}
-	var configured map[string]string
+	// types.String, not string: validate and plan run before a value from a variable or another resource is known.
+	var configured map[string]types.String
 	diags.Append(data.Settings.ElementsAs(ctx, &configured, false)...)
 	if diags.HasError() {
 		return diags
 	}
-	for key := range configured {
+	for key, value := range configured {
+		if value.IsNull() {
+			diags.AddAttributeError(path.Root("settings").AtMapKey(key), "Null value in settings",
+				fmt.Sprintf("settings key %q is null; set a value or leave the key out.", key))
+		}
 		lower := strings.ToLower(key)
 		for _, marker := range secretLikeSettingKeys {
 			if strings.Contains(lower, marker) {
@@ -560,7 +568,7 @@ func (r *CAAccountResource) Update(ctx context.Context, req resource.UpdateReque
 	// the stored ones (it ignores an empty credentials map on update) and only metadata is written, so
 	// the provider-specific "requires credentials[...]" rules apply only to what is sent now.
 	resendWO := shouldSendWriteOnlyValue(state.CredentialsWOV, plan.CredentialsWOV)
-	usesWO := writeOnlyCredentialsConfigured(ctx, config.CredentialsWO)
+	usesWO, _ := writeOnlyCredentialsConfigured(ctx, config.CredentialsWO)
 	if !usesWO || resendWO {
 		if err := plan.validateCredentials(ctx, config.CredentialsWO); err != nil {
 			resp.Diagnostics.AddError("Invalid CA Account Credentials", err.Error())

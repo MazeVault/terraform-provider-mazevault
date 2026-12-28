@@ -3,7 +3,6 @@ module mazevault.com/terraform-provider
 go 1.26.4
 
 require (
-	github.com/go-resty/resty/v2 v2.17.2
 	github.com/hashicorp/terraform-plugin-framework v1.19.0
 	mazevault.com/sdks/go v0.0.0
 )
